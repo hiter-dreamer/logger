@@ -1,8 +1,0 @@
-{
-	"InstallScripts" : 
-	[
-		"/home/alen/logger/build/cmake_install.cmake",
-		"/home/alen/logger/build/third_party/spdlog/cmake_install.cmake"
-	],
-	"Parallel" : false
-}

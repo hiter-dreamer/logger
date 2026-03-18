@@ -1,6 +1,0 @@
-/home/alen/logger/build/CMakeFiles/learn.dir
-/home/alen/logger/build/CMakeFiles/edit_cache.dir
-/home/alen/logger/build/CMakeFiles/rebuild_cache.dir
-/home/alen/logger/build/third_party/spdlog/CMakeFiles/spdlog.dir
-/home/alen/logger/build/third_party/spdlog/CMakeFiles/edit_cache.dir
-/home/alen/logger/build/third_party/spdlog/CMakeFiles/rebuild_cache.dir
