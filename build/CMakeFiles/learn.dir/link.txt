@@ -1,0 +1,1 @@
+/usr/bin/c++ -std=c++17 CMakeFiles/learn.dir/src/learn.cpp.o -o learn  third_party/spdlog/libspdlog.a -lpthread
