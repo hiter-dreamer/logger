@@ -19,7 +19,7 @@ namespace logger
     using StringView = std::string_view;
     using MemoryBuf = std::string;
 
-    enum class LoGgLevel
+    enum class LoGLevel
     {
         kTrace = LOGGER_LEVEL_TRACE,
         kDebug = LOGGER_LEVEL_DEBUG,

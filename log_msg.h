@@ -6,14 +6,14 @@ namespace logger
 {
     struct LogMsg
     {
-        LogMsg(SourceLocation loc, LoGgLevel level, StringView message);
-        LogMsg(LoGgLevel level, StringView message);
+        LogMsg(SourceLocation loc, LoGLevel level, StringView message);
+        LogMsg(LoGLevel level, StringView message);
 
         LogMsg(const LogMsg &other) = default;
         LogMsg &operator=(const LogMsg &other) = default;
 
         SourceLocation location;
-        LoGgLevel level;
+        LoGLevel level;
         StringView message;
     };
 

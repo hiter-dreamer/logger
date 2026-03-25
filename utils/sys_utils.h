@@ -11,5 +11,7 @@ namespace logger
 
     size_t GetThreadId();
 
+    void LocalTime(std::tm* tm,std::time_t* now);
+
 } // namespace logger
 

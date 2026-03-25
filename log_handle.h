@@ -31,20 +31,20 @@ namespace logger
 
         LogHandle &operator=(const LogHandle &) = delete;
         //level
-        void SetLevel(LoGgLevel level);
+        void SetLevel(LoGLevel level);
 
-        LoGgLevel GetLevel() const;
+        LoGLevel GetLevel() const;
 
-        void Log(LoGgLevel level,SourceLocation loc,StringView message);
+        void Log(SourceLocation loc,LoGLevel level,StringView message);
 
         protected:
-            bool ShouldLog_(LoGgLevel level) const noexcept {return level>=level_ && !sinks_.empty();}
+            bool ShouldLog_(LoGLevel level) const noexcept {return level>=level_ && !sinks_.empty();}
 
             void Log_(const LogMsg& log_msg);
 
         
         private:
-            std::atomic<LoGgLevel> level_;
+            std::atomic<LoGLevel> level_;
             std::vector<LogSinkPtr> sinks_;
 
     };
