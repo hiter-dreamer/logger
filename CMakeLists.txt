@@ -8,16 +8,21 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_subdirectory(third_party/fmt)
 
-add_library(logger STATIC
-  log_msg.cc
-  log_handle.cc
-  formatter/default_formatter.cc
-  sinks/console_sink.cc
+set(LOGGER_SOURCES
+  src/log_msg.cc
+  src/log_handle.cc
+  src/formatter/default_formatter.cc
+  src/sinks/console_sink.cc
   utils/sys_util.cc
 )
-target_include_directories(logger PUBLIC
-  ${CMAKE_CURRENT_SOURCE_DIR}
-  ${CMAKE_CURRENT_SOURCE_DIR}/include
+
+add_library(logger STATIC ${LOGGER_SOURCES})
+target_include_directories(logger
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_link_libraries(logger PRIVATE fmt::fmt)
 
