@@ -1,5 +1,23 @@
 {
-  "C_Cpp.default.compileCommands": "${workspaceFolder}/build/compile_commands.json",
-  "C_Cpp.default.cppStandard": "c++17",
-  "C_Cpp.default.intelliSenseMode": "linux-gcc-x64"
+    // C++ 编译器路径（改成你自己的 g++ 路径）
+    "C_Cpp.default.compilerPath": "g++",
+    // 使用默认 IntelliSense 引擎
+    "C_Cpp.intelliSenseEngine": "default",
+    "C_Cpp.default.compileCommands": "${workspaceFolder}/build/compile_commands.json",
+    // C++ 标准
+    "C_Cpp.default.cppStandard": "c++17",
+    "C_Cpp.formatting": "clangFormat",
+    "editor.formatOnSave": true,
+    "editor.fontSize": 26,
+    // 自动格式化
+    "[cpp]": {
+        "editor.formatOnSave": true,
+    },
+    // 关闭无关提示
+    "C_Cpp.errorSquiggles": "enabled",
+    // 文件自动保存（可选）
+    "files.autoSave": "afterDelay",
+    "cmake.revealLog": "never",
+    "cmake.configureOnEdit": false,
+    "cmake.configureOnOpen": true
 }

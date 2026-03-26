@@ -1,24 +1,39 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(mini_logger LANGUAGES CXX)
+
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-set(LOGGER_PLATFORM_SOURCES)
-if (WIN32)
-  list(APPEND LOGGER_PLATFORM_SOURCES utils/sys_utils_win.cc)
-else()
-  list(APPEND LOGGER_PLATFORM_SOURCES utils/sys_utils_linux.cc)
-endif()
+add_subdirectory(third_party/fmt)
 
-add_library(logger STATIC
-  log_msg.cc
-  log_handle.cc
-  formatter/default_formatter.cc
-  sinks/console_sink.cc
-  ${LOGGER_PLATFORM_SOURCES}
+set(LOGGER_SOURCES
+  src/log_msg.cc
+  src/log_handle.cc
+  src/formatter/default_formatter.cc
+  src/sinks/console_sink.cc
+  utils/sys_util.cc
 )
-target_include_directories(logger PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+add_library(logger STATIC ${LOGGER_SOURCES})
+target_include_directories(logger
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(logger PRIVATE fmt::fmt)
 
 add_executable(logger_demo example/main.cc)
 target_link_libraries(logger_demo PRIVATE logger)
+
+add_executable(fmt_demo example/fmt_try.cpp)
+target_link_libraries(fmt_demo PRIVATE fmt::fmt)
+
+
+add_executable(internal_log_demo example/internal_log_demo.cc)
+target_include_directories(internal_log_demo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(internal_log_demo PRIVATE fmt::fmt)
+target_compile_definitions(internal_log_demo PRIVATE ENABLE_LOG)

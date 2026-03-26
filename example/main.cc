@@ -1,8 +1,8 @@
 #include <memory>
 
-#include "log_common.h"
-#include "log_handle.h"
-#include "sinks/console_sink.h"
+#include "logger/log_common.h"
+#include "logger/log_handle.h"
+#include "logger/sinks/console_sink.h"
 
 int main() {
     auto console_sink = std::make_shared<logger::ConsoleSink>();
