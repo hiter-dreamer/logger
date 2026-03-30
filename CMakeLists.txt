@@ -6,9 +6,13 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-add_subdirectory(third_party/fmt)
+find_package(fmt CONFIG REQUIRED)
+find_package(ZLIB REQUIRED)
+find_package(zstd CONFIG REQUIRED)
 
 set(LOGGER_SOURCES
+  context/executor.cc
+  context/threadpool.cc
   src/log_msg.cc
   src/log_handle.cc
   src/formatter/default_formatter.cc
@@ -24,14 +28,18 @@ target_include_directories(logger
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(logger PRIVATE fmt::fmt)
+target_link_libraries(logger
+  PUBLIC
+    fmt::fmt
+    ZLIB::ZLIB
+    zstd::libzstd
+)
 
 add_executable(logger_demo example/main.cc)
 target_link_libraries(logger_demo PRIVATE logger)
 
 add_executable(fmt_demo example/fmt_try.cpp)
 target_link_libraries(fmt_demo PRIVATE fmt::fmt)
-
 
 add_executable(internal_log_demo example/internal_log_demo.cc)
 target_include_directories(internal_log_demo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
