@@ -10,10 +10,7 @@ class Context {
  public:
   Executor& GetExecutor();
 
-  static Context* GetInstance() {
-    static Context* instance = new Context();
-    return instance;
-  }
+  static Context& GetInstance();
 
   Context(const Context& other) = delete;
   Context& operator=(const Context& other) = delete;
@@ -29,7 +26,7 @@ class Context {
 // 拿到单例
 #define CONTEXT logger::ctx::Context::GetInstance()
 // 拿到全局 Executor 引用
-#define EXECUTOR (CONTEXT->GetExecutor())
+#define EXECUTOR (CONTEXT.GetExecutor())
 // 往制定线程池投递任务
 #define POST_TASK(tag, task) EXECUTOR.PostTask(tag, task)
 //

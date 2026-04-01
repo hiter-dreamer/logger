@@ -11,10 +11,13 @@ find_package(ZLIB REQUIRED)
 find_package(zstd CONFIG REQUIRED)
 
 set(LOGGER_SOURCES
+  compress/zstd_compress.cc
+  compress/zlib_compress.cc
   context/executor.cc
   context/threadpool.cc
   src/log_msg.cc
   src/log_handle.cc
+  src/log_factory.cc
   src/formatter/default_formatter.cc
   src/sinks/console_sink.cc
   utils/sys_util.cc
@@ -49,3 +52,7 @@ target_compile_definitions(internal_log_demo PRIVATE ENABLE_LOG)
 add_executable(executor_demo example/executor_demo.cc)
 target_include_directories(executor_demo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(executor_demo PRIVATE logger)
+
+add_executable(compress_demo example/compress_demo.cc)
+target_include_directories(compress_demo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(compress_demo PRIVATE logger)
