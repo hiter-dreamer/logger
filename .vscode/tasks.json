@@ -6,12 +6,8 @@
       "type": "shell",
       "command": "cmake",
       "args": [
-        "-S",
-        "${workspaceFolder}",
-        "-B",
-        "${workspaceFolder}/build",
-        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-        "-DCMAKE_BUILD_TYPE=Debug"
+        "--preset",
+        "dev"
       ],
       "group": "build",
       "problemMatcher": []
@@ -22,7 +18,8 @@
       "command": "cmake",
       "args": [
         "--build",
-        "${workspaceFolder}/build",
+        "--preset",
+        "dev",
         "-j"
       ],
       "dependsOn": "cmake: configure",
@@ -37,7 +34,8 @@
       "command": "cmake",
       "args": [
         "--build",
-        "${workspaceFolder}/build",
+        "--preset",
+        "dev",
         "--target",
         "logger_demo",
         "-j"
@@ -53,7 +51,8 @@
       "command": "cmake",
       "args": [
         "--build",
-        "${workspaceFolder}/build",
+        "--preset",
+        "dev",
         "--target",
         "fmt_demo",
         "-j"
@@ -69,7 +68,8 @@
       "command": "cmake",
       "args": [
         "--build",
-        "${workspaceFolder}/build",
+        "--preset",
+        "dev",
         "--target",
         "internal_log_demo",
         "-j"

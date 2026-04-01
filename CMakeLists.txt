@@ -45,3 +45,7 @@ add_executable(internal_log_demo example/internal_log_demo.cc)
 target_include_directories(internal_log_demo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(internal_log_demo PRIVATE fmt::fmt)
 target_compile_definitions(internal_log_demo PRIVATE ENABLE_LOG)
+
+add_executable(executor_demo example/executor_demo.cc)
+target_include_directories(executor_demo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(executor_demo PRIVATE logger)

@@ -27,11 +27,11 @@ struct ThreadPoolTag {
 
   explicit ThreadPoolTag(uint64_t raw_value) : value(raw_value) {}
 
-  bool operator==(const ThreadPoolTag &other) const {
+  bool operator==(const ThreadPoolTag& other) const {
     return value == other.value;
   }
 
-  bool operator!=(const ThreadPoolTag &other) const {
+  bool operator!=(const ThreadPoolTag& other) const {
     return value != other.value;
   }
 };
@@ -41,43 +41,44 @@ struct RepeatedTaskId {
 
   explicit RepeatedTaskId(uint64_t raw_value) : value(raw_value) {}
 
-  bool operator==(const RepeatedTaskId &other) const {
+  bool operator==(const RepeatedTaskId& other) const {
     return value == other.value;
   }
 
-  bool operator!=(const RepeatedTaskId &other) const {
+  bool operator!=(const RepeatedTaskId& other) const {
     return value != other.value;
   }
 };
 
 struct ThreadPoolTagHash {
-  size_t operator()(const ThreadPoolTag &tag) const {
+  size_t operator()(const ThreadPoolTag& tag) const {
     return std::hash<uint64_t>{}(tag.value);
   }
 };
 
 struct RepeatedTaskIdHash {
-  size_t operator()(const RepeatedTaskId &task_id) const {
+  size_t operator()(const RepeatedTaskId& task_id) const {
     return std::hash<uint64_t>{}(task_id.value);
   }
 };
 
 class Executor {
-public:
+ public:
   Executor();
   ~Executor();
 
-  Executor(const Executor &other) = delete;
-  Executor &operator=(const Executor &other) = delete;
+  Executor(const Executor& other) = delete;
+  Executor& operator=(const Executor& other) = delete;
 
-  ThreadPoolTag AddThreadPool(const ThreadPoolTag &tag);
+  ThreadPoolTag AddThreadPool(const ThreadPoolTag& tag);
 
-  void PostTask(const ThreadPoolTag &tag, Task task);
+  void PostTask(const ThreadPoolTag& tag, Task task);
 
   template <typename DurationRep, typename DurationPeriod>
-  void PostDelayedTask(const ThreadPoolTag &pool_tag, Task task,
-                       const std::chrono::duration<DurationRep, DurationPeriod>
-                           &delay_duration) {
+  void PostDelayedTask(const ThreadPoolTag& pool_tag, Task task,
+                       const std::chrono::duration<DurationRep, DurationPeriod>&
+                           delay_duration) {
+    // 先包装成按 tag 投递的任务，再交给定时器统一调度。
     Task dispatch_task =
         std::bind(&Executor::PostTask, this, pool_tag, std::move(task));
 
@@ -89,9 +90,10 @@ public:
 
   template <typename DurationRep, typename DurationPeriod>
   RepeatedTaskId PostRepeatedTask(
-      const ThreadPoolTag &pool_tag, Task task,
-      const std::chrono::duration<DurationRep, DurationPeriod> &repeat_interval,
+      const ThreadPoolTag& pool_tag, Task task,
+      const std::chrono::duration<DurationRep, DurationPeriod>& repeat_interval,
       uint64_t repeat_num) {
+    // 重复任务真正到点后，仍然需要回到对应 tag 的线程池执行。
     Task dispatch_task =
         std::bind(&Executor::PostTask, this, pool_tag, std::move(task));
 
@@ -108,67 +110,61 @@ public:
   }
 
   template <typename F, typename... Args>
-  decltype(auto) PostRetTask(const ThreadPoolTag &pool_tag, F &&f,
-                             Args &&...args) {
+  decltype(auto) PostRetTask(const ThreadPoolTag& pool_tag, F&& f,
+                             Args&&... args) {
     std::shared_ptr<ThreadPool> target_thread_pool =
         executor_context_->GetThreadPool(pool_tag);
     return target_thread_pool->RunRetTask(std::forward<F>(f),
                                           std::forward<Args>(args)...);
   }
 
-private:
+ private:
   class ExecutorTimer {
 
-  public:
+   public:
     ExecutorTimer();
     ~ExecutorTimer();
 
-    ExecutorTimer(const ExecutorTimer &other) = delete;
-    ExecutorTimer &operator=(const ExecutorTimer &other) = delete;
+    ExecutorTimer(const ExecutorTimer& other) = delete;
+    ExecutorTimer& operator=(const ExecutorTimer& other) = delete;
 
     bool Start();
     void Stop();
 
     void PostDelayedTask(Task task,
-                         const std::chrono::microseconds &delay_duration);
+                         const std::chrono::microseconds& delay_duration);
     RepeatedTaskId
     PostRepeatedTask(Task task,
-                     const std::chrono::microseconds &repeat_interval,
+                     const std::chrono::microseconds& repeat_interval,
                      uint64_t repeat_num);
     void CancelRepeatedTask(RepeatedTaskId task_id);
 
-  public:
-    struct ScheduledTask {
+   public:
+   struct ScheduledTask {
       std::chrono::time_point<std::chrono::high_resolution_clock> time_point;
       Task task;
       std::optional<RepeatedTaskId> repeated_id;
 
-      bool operator<(const ScheduledTask &other) const {
+      bool operator<(const ScheduledTask& other) const {
         return this->time_point > other.time_point;
       }
     };
 
+    struct RepeatedTaskState {
+      Task original_task;
+      Task scheduled_task;
+      std::chrono::microseconds repeat_interval;
+      RepeatedTaskId repeated_task_id;
+      uint64_t remaining_runs;
+    };
+
   private:
     void RunLoop();
-    void PushScheduledTask(ScheduledTask scheduled_task);
-    bool IsRepeatedTaskActive(const RepeatedTaskId &repeated_task_id);
-    void FinishRepeatedTask(const RepeatedTaskId &repeated_task_id);
-    Task BuildRepeatedTask(Task task,
-                           std::chrono::microseconds repeat_interval,
-                           RepeatedTaskId repeated_task_id,
-                           uint64_t repeat_num);
-    void ScheduleRepeatedTask(Task task,
-                              const std::chrono::microseconds &repeat_interval,
-                              RepeatedTaskId repeated_task_id,
-                              uint64_t repeat_num);
-    void ScheduleTask(Task task, std::chrono::microseconds scheduled_delay,
-                      std::optional<RepeatedTaskId> repeated_task_id,
-                      uint64_t repeated_num);
     RepeatedTaskId GetNextRepeatedTaskId() {
       return RepeatedTaskId{next_repeated_task_id_.fetch_add(1)};
     }
 
-  private:
+   private:
     std::priority_queue<ScheduledTask> scheduled_tasks_;
     std::mutex mutex_;
     std::condition_variable scheduled_task_cv_;
@@ -182,23 +178,23 @@ private:
   };
 
   class ExecutorContext {
-  public:
+   public:
     ExecutorContext() = default;
     ~ExecutorContext() = default;
 
-    ExecutorContext(const ExecutorContext &other) = delete;
-    ExecutorContext &operator=(const ExecutorContext &other) = delete;
+    ExecutorContext(const ExecutorContext& other) = delete;
+    ExecutorContext& operator=(const ExecutorContext& other) = delete;
 
-    ThreadPoolTag AddThreadPool(const ThreadPoolTag &tag);
+    ThreadPoolTag AddThreadPool(const ThreadPoolTag& tag);
 
-  private:
-    std::shared_ptr<ThreadPool> GetThreadPool(const ThreadPoolTag &tag);
+   private:
+    std::shared_ptr<ThreadPool> GetThreadPool(const ThreadPoolTag& tag);
 
     ThreadPoolTag GetNextThreadPoolTag();
 
     friend class Executor;
 
-  private:
+   private:
     std::unordered_map<ThreadPoolTag, std::shared_ptr<ThreadPool>,
                        ThreadPoolTagHash>
         thread_pool_dict_;
@@ -206,7 +202,7 @@ private:
     std::atomic<uint64_t> next_thread_pool_tag_{1};
   };
 
-private:
+ private:
   std::unique_ptr<ExecutorContext> executor_context_;
   std::unique_ptr<ExecutorTimer> executor_timer_;
 };

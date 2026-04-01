@@ -8,14 +8,14 @@ namespace ctx {
 
 namespace {
 
-std::string BuildMissingThreadPoolMessage(const ThreadPoolTag &tag) {
+std::string BuildMissingThreadPoolMessage(const ThreadPoolTag& tag) {
   std::ostringstream message_stream;
   message_stream << "ThreadPool not found for tag=" << tag.value;
   return message_stream.str();
 }
 
 std::chrono::microseconds
-ValidateDelay(const std::chrono::microseconds &delay_duration) {
+ValidateDelay(const std::chrono::microseconds& delay_duration) {
   if (delay_duration.count() < 0) {
     throw std::invalid_argument("Delay must be non-negative");
   }
@@ -34,11 +34,11 @@ Executor::~Executor() {
   executor_context_.reset();
 }
 
-ThreadPoolTag Executor::AddThreadPool(const ThreadPoolTag &tag) {
+ThreadPoolTag Executor::AddThreadPool(const ThreadPoolTag& tag) {
   return executor_context_->AddThreadPool(tag);
 }
 
-void Executor::PostTask(const ThreadPoolTag &tag, Task task) {
+void Executor::PostTask(const ThreadPoolTag& tag, Task task) {
   std::shared_ptr<ThreadPool> target_thread_pool =
       executor_context_->GetThreadPool(tag);
   target_thread_pool->RunTask(std::move(task));
@@ -84,16 +84,82 @@ void Executor::ExecutorTimer::Stop() {
 }
 
 void Executor::ExecutorTimer::PostDelayedTask(
-    Task task, const std::chrono::microseconds &delay_duration) {
-  ScheduleTask(std::move(task), ValidateDelay(delay_duration), std::nullopt, 1);
+    Task task, const std::chrono::microseconds& delay_duration) {
+  if (!is_running_.load()) {
+    throw std::runtime_error("ExecutorTimer is not running");
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // 一次性任务只负责入队，到点后由 RunLoop 统一取出执行。
+    scheduled_tasks_.push(
+        ScheduledTask{std::chrono::high_resolution_clock::now() +
+                          ValidateDelay(delay_duration),
+                      std::move(task), std::nullopt});
+  }
+  scheduled_task_cv_.notify_all();
 }
 
 RepeatedTaskId Executor::ExecutorTimer::PostRepeatedTask(
-    Task task, const std::chrono::microseconds &repeat_interval,
+    Task task, const std::chrono::microseconds& repeat_interval,
     uint64_t repeat_num) {
+  if (!is_running_.load()) {
+    throw std::runtime_error("ExecutorTimer is not running");
+  }
+
   const RepeatedTaskId repeated_task_id = GetNextRepeatedTaskId();
-  ScheduleRepeatedTask(std::move(task), ValidateDelay(repeat_interval),
-                       repeated_task_id, repeat_num);
+  const std::shared_ptr<RepeatedTaskState> repeated_task_state =
+      std::make_shared<RepeatedTaskState>(RepeatedTaskState{
+          std::move(task),
+          Task{},
+          ValidateDelay(repeat_interval),
+          repeated_task_id,
+          repeat_num});
+
+  // 重复任务闭包只围绕一份共享状态工作，避免分散维护任务、次数和间隔。
+  repeated_task_state->scheduled_task = [this, repeated_task_state]() mutable {
+    repeated_task_state->original_task();
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!is_running_.load()) {
+      return;
+    }
+
+    const bool is_active =
+        active_repeated_task_ids_.find(repeated_task_state->repeated_task_id) !=
+        active_repeated_task_ids_.end();
+    if (!is_active) {
+      return;
+    }
+
+    if (repeated_task_state->remaining_runs == 1) {
+      active_repeated_task_ids_.erase(repeated_task_state->repeated_task_id);
+      scheduled_task_cv_.notify_all();
+      return;
+    }
+
+    if (repeated_task_state->remaining_runs > 1) {
+      --repeated_task_state->remaining_runs;
+    }
+
+    scheduled_tasks_.push(ScheduledTask{
+        std::chrono::high_resolution_clock::now() +
+            repeated_task_state->repeat_interval,
+        repeated_task_state->scheduled_task,
+        repeated_task_state->repeated_task_id});
+    scheduled_task_cv_.notify_all();
+  };
+
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // 首次注册必须与首次入队放在同一临界区，避免调度线程看到不一致状态。
+    active_repeated_task_ids_.insert(repeated_task_id);
+    scheduled_tasks_.push(ScheduledTask{
+        std::chrono::high_resolution_clock::now() +
+            repeated_task_state->repeat_interval,
+        repeated_task_state->scheduled_task, repeated_task_id});
+  }
+  scheduled_task_cv_.notify_all();
   return repeated_task_id;
 }
 
@@ -116,6 +182,7 @@ void Executor::ExecutorTimer::RunLoop() {
     const ScheduledTask next_scheduled_task = scheduled_tasks_.top();
     const auto current_time = std::chrono::high_resolution_clock::now();
     if (next_scheduled_task.time_point > current_time) {
+      // 等待最早到期任务的同时，允许停止信号或更早任务插队打断当前等待。
       scheduled_task_cv_.wait_until(
           lock, next_scheduled_task.time_point, [this, &next_scheduled_task]() {
             return !is_running_.load() || scheduled_tasks_.empty() ||
@@ -126,10 +193,11 @@ void Executor::ExecutorTimer::RunLoop() {
     }
 
     scheduled_tasks_.pop();
-    const bool should_run =
-        !next_scheduled_task.repeated_id.has_value() ||
-        active_repeated_task_ids_.find(next_scheduled_task.repeated_id.value()) !=
-            active_repeated_task_ids_.end();
+    // 重复任务在真正执行前还要再做一次活跃性检查。
+    const bool should_run = !next_scheduled_task.repeated_id.has_value() ||
+                            active_repeated_task_ids_.find(
+                                next_scheduled_task.repeated_id.value()) !=
+                                active_repeated_task_ids_.end();
     lock.unlock();
     if (should_run) {
       timer_thread_pool_->RunTask(next_scheduled_task.task);
@@ -138,94 +206,8 @@ void Executor::ExecutorTimer::RunLoop() {
   }
 }
 
-void Executor::ExecutorTimer::PushScheduledTask(ScheduledTask scheduled_task) {
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    scheduled_tasks_.push(std::move(scheduled_task));
-  }
-  scheduled_task_cv_.notify_all();
-}
-
-bool Executor::ExecutorTimer::IsRepeatedTaskActive(
-    const RepeatedTaskId &repeated_task_id) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (!is_running_.load()) {
-    return false;
-  }
-  return active_repeated_task_ids_.find(repeated_task_id) !=
-         active_repeated_task_ids_.end();
-}
-
-void Executor::ExecutorTimer::FinishRepeatedTask(
-    const RepeatedTaskId &repeated_task_id) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  active_repeated_task_ids_.erase(repeated_task_id);
-  scheduled_task_cv_.notify_all();
-}
-
-Task Executor::ExecutorTimer::BuildRepeatedTask(
-    Task task, std::chrono::microseconds repeat_interval,
-    RepeatedTaskId repeated_task_id, uint64_t repeat_num) {
-  if (repeat_num == 1) {
-    return [this, repeated_task_id, task = std::move(task)]() mutable {
-      task();
-      FinishRepeatedTask(repeated_task_id);
-    };
-  }
-
-  if (repeat_num == 0) {
-    return [this, repeated_task_id, repeat_interval,
-            task = std::move(task)]() mutable {
-      task();
-      if (!IsRepeatedTaskActive(repeated_task_id)) {
-        return;
-      }
-      ScheduleTask(std::move(task), repeat_interval, repeated_task_id, 0);
-    };
-  }
-
-  return [this, repeated_task_id, repeat_interval, repeat_num,
-          task = std::move(task)]() mutable {
-    task();
-    if (!IsRepeatedTaskActive(repeated_task_id)) {
-      return;
-    }
-    ScheduleTask(std::move(task), repeat_interval, repeated_task_id,
-                 repeat_num - 1);
-  };
-}
-
-void Executor::ExecutorTimer::ScheduleRepeatedTask(
-    Task task, const std::chrono::microseconds &repeat_interval,
-    RepeatedTaskId repeated_task_id, uint64_t repeat_num) {
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    active_repeated_task_ids_.insert(repeated_task_id);
-  }
-  ScheduleTask(std::move(task), repeat_interval, repeated_task_id, repeat_num);
-}
-
-void Executor::ExecutorTimer::ScheduleTask(
-    Task task, std::chrono::microseconds scheduled_delay,
-    std::optional<RepeatedTaskId> repeated_task_id, uint64_t repeated_num) {
-  if (!is_running_.load()) {
-    throw std::runtime_error("ExecutorTimer is not running");
-  }
-
-  Task scheduled_task = std::move(task);
-  if (repeated_task_id.has_value()) {
-    scheduled_task =
-        BuildRepeatedTask(std::move(scheduled_task), scheduled_delay,
-                          repeated_task_id.value(), repeated_num);
-  }
-
-  PushScheduledTask(ScheduledTask{
-      std::chrono::high_resolution_clock::now() + scheduled_delay,
-      std::move(scheduled_task), repeated_task_id});
-}
-
 std::shared_ptr<ThreadPool>
-Executor::ExecutorContext::GetThreadPool(const ThreadPoolTag &tag) {
+Executor::ExecutorContext::GetThreadPool(const ThreadPoolTag& tag) {
   std::lock_guard<std::mutex> lock(mutex_);
   const auto thread_pool_entry = thread_pool_dict_.find(tag);
   if (thread_pool_entry == thread_pool_dict_.end()) {
@@ -239,10 +221,11 @@ ThreadPoolTag Executor::ExecutorContext::GetNextThreadPoolTag() {
 }
 
 ThreadPoolTag
-Executor::ExecutorContext::AddThreadPool(const ThreadPoolTag &tag) {
+Executor::ExecutorContext::AddThreadPool(const ThreadPoolTag& tag) {
   std::lock_guard<std::mutex> lock(mutex_);
 
   ThreadPoolTag resolved_tag = tag;
+
   while (thread_pool_dict_.find(resolved_tag) != thread_pool_dict_.end()) {
     resolved_tag = GetNextThreadPoolTag();
   }
