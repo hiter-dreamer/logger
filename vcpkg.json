@@ -5,6 +5,8 @@
   "dependencies": [
     "fmt",
     "zlib",
-    "zstd"
+    "zstd",
+    "openssl",
+    "cryptopp"
   ]
 }

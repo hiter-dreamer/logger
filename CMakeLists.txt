@@ -9,12 +9,15 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(fmt CONFIG REQUIRED)
 find_package(ZLIB REQUIRED)
 find_package(zstd CONFIG REQUIRED)
+find_package(OpenSSL REQUIRED)
+find_package(cryptopp CONFIG REQUIRED)
 
 set(LOGGER_SOURCES
   compress/zstd_compress.cc
   compress/zlib_compress.cc
   context/executor.cc
   context/threadpool.cc
+  crypt/crypt.cc
   src/log_msg.cc
   src/log_handle.cc
   src/log_factory.cc
@@ -36,6 +39,9 @@ target_link_libraries(logger
     fmt::fmt
     ZLIB::ZLIB
     zstd::libzstd
+    OpenSSL::SSL
+    OpenSSL::Crypto
+    cryptopp::cryptopp
 )
 
 add_executable(logger_demo example/main.cc)
@@ -56,3 +62,10 @@ target_link_libraries(executor_demo PRIVATE logger)
 add_executable(compress_demo example/compress_demo.cc)
 target_include_directories(compress_demo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(compress_demo PRIVATE logger)
+
+add_executable(openssl_demo example/openssl_demo.cc)
+target_link_libraries(openssl_demo PRIVATE OpenSSL::Crypto)
+
+add_executable(cryptopp_demo example/cryptopp_demo.cc)
+target_include_directories(cryptopp_demo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(cryptopp_demo PRIVATE logger)
