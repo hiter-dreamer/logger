@@ -2,6 +2,7 @@
 
 #include <stdexcept>
 
+#include "cryptopp/base64.h"
 #include "cryptopp/cryptlib.h"
 #include "cryptopp/eccrypto.h"
 #include "cryptopp/filters.h"
@@ -54,6 +55,30 @@ std::string HexKeyToBinary(const std::string& hex_key) {
   // MessageEnd 通知过滤器输入结束并刷新剩余输出。
   decoder.MessageEnd();
   return binary_key;
+}
+
+std::string BinaryToBase64(const std::string& binary_data) {
+  std::string base64_data;
+  // Base64Encoder 负责把二进制字节流编码成 Base64 文本。
+  CryptoPP::Base64Encoder encoder(nullptr, false);
+  encoder.Attach(new CryptoPP::StringSink(base64_data));
+  encoder.Put(reinterpret_cast<const CryptoPP::byte*>(binary_data.data()),
+              binary_data.size());
+  // MessageEnd 通知过滤器输入结束并刷新剩余输出。
+  encoder.MessageEnd();
+  return base64_data;
+}
+
+std::string Base64ToBinary(const std::string& base64_data) {
+  std::string binary_data;
+  // Base64Decoder 负责把 Base64 文本还原成原始二进制。
+  CryptoPP::Base64Decoder decoder;
+  decoder.Attach(new CryptoPP::StringSink(binary_data));
+  decoder.Put(reinterpret_cast<const CryptoPP::byte*>(base64_data.data()),
+              base64_data.size());
+  // MessageEnd 通知过滤器输入结束并刷新剩余输出。
+  decoder.MessageEnd();
+  return binary_data;
 }
 
 ECDHKeyPair GenECDHKey() {

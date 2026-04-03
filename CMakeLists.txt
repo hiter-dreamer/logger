@@ -6,17 +6,24 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+
+set(PROTO_FILES
+  ${CMAKE_CURRENT_SOURCE_DIR}/proto/effective_msg.proto
+)
+
 find_package(fmt CONFIG REQUIRED)
 find_package(ZLIB REQUIRED)
 find_package(zstd CONFIG REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(cryptopp CONFIG REQUIRED)
+find_package(Protobuf CONFIG REQUIRED)
 
 set(LOGGER_SOURCES
   compress/zstd_compress.cc
   compress/zlib_compress.cc
   context/executor.cc
   context/threadpool.cc
+  crypt/aes_crypt.cc
   crypt/crypt.cc
   src/log_msg.cc
   src/log_handle.cc
@@ -44,6 +51,16 @@ target_link_libraries(logger
     cryptopp::cryptopp
 )
 
+add_library(logger_proto STATIC)
+target_sources(logger_proto PRIVATE ${PROTO_FILES})
+target_link_libraries(logger_proto PUBLIC protobuf::libprotobuf)
+
+protobuf_generate(
+  TARGET logger_proto
+  LANGUAGE cpp
+)
+target_include_directories(logger_proto PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
+
 add_executable(logger_demo example/main.cc)
 target_link_libraries(logger_demo PRIVATE logger)
 
@@ -64,8 +81,19 @@ target_include_directories(compress_demo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(compress_demo PRIVATE logger)
 
 add_executable(openssl_demo example/openssl_demo.cc)
-target_link_libraries(openssl_demo PRIVATE OpenSSL::Crypto)
+target_link_libraries(openssl_demo PRIVATE OpenSSL::SSL)
+
+add_executable(openssl_aes example/opensslaes.cc)
+target_link_libraries(openssl_aes PRIVATE OpenSSL::Crypto)
 
 add_executable(cryptopp_demo example/cryptopp_demo.cc)
 target_include_directories(cryptopp_demo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(cryptopp_demo PRIVATE logger)
+
+add_executable(aes_gcm_demo example/aes_gcm_demo.cc)
+target_include_directories(aes_gcm_demo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(aes_gcm_demo PRIVATE logger)
+
+add_executable(protobuf_demo example/protobuf_demo.cc)
+target_include_directories(protobuf_demo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(protobuf_demo PRIVATE logger_proto)

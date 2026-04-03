@@ -19,6 +19,10 @@ std::string BinaryKeyToHex(const std::string& binary_key);
 
 std::string HexKeyToBinary(const std::string& hex_key);
 
+std::string BinaryToBase64(const std::string& binary_data);
+
+std::string Base64ToBinary(const std::string& base64_data);
+
 class Crypt {
  public:
   virtual ~Crypt() = default;
