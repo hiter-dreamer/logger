@@ -91,7 +91,7 @@ SplitNonceAndCiphertext(const std::string& binary_payload) {
 
 } // namespace
 
-AESCrypt::AESCrypt(std::string key) : key_(HexKeyToBinary(key)) {
+AESCrypt::AESCrypt(std::string binary_key) : key_(std::move(binary_key)) {
   ValidateKeySize(key_, CryptoPP::AES::DEFAULT_KEYLENGTH, "AES key");
 }
 
@@ -114,10 +114,10 @@ std::string AESCrypt::Decrypt(const void* data, const size_t size) {
                           nonce_and_ciphertext.first);
 }
 
-std::string AESCrypt::GenerateKey() {
+std::string AESCrypt::GenerateKeyBinary() {
   const std::string binary_key =
       GenerateRandomBytes(CryptoPP::AES::DEFAULT_KEYLENGTH);
-  return BinaryKeyToHex(binary_key);
+  return binary_key;
 }
 
 } // namespace crypt

@@ -6,10 +6,10 @@ namespace logger {
 namespace crypt {
 class AESCrypt final : public Crypt {
  public:
-  AESCrypt(std::string key);
+  AESCrypt(std::string binary_key);
   ~AESCrypt() = default;
 
-  static std::string GenerateKey();
+  static std::string GenerateKeyBinary();
 
   void Encrypt(const void* input, size_t input_size,
                std::string& output) override;
