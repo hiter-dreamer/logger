@@ -141,7 +141,7 @@ class Executor {
 
    public:
    struct ScheduledTask {
-      std::chrono::time_point<std::chrono::high_resolution_clock> time_point;
+      std::chrono::time_point<std::chrono::steady_clock> time_point;
       Task task;
       std::optional<RepeatedTaskId> repeated_id;
 

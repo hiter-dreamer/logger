@@ -93,7 +93,7 @@ void Executor::ExecutorTimer::PostDelayedTask(
     std::lock_guard<std::mutex> lock(mutex_);
     // 一次性任务只负责入队，到点后由 RunLoop 统一取出执行。
     scheduled_tasks_.push(
-        ScheduledTask{std::chrono::high_resolution_clock::now() +
+        ScheduledTask{std::chrono::steady_clock::now() +
                           ValidateDelay(delay_duration),
                       std::move(task), std::nullopt});
   }
@@ -143,7 +143,7 @@ RepeatedTaskId Executor::ExecutorTimer::PostRepeatedTask(
     }
 
     scheduled_tasks_.push(ScheduledTask{
-        std::chrono::high_resolution_clock::now() +
+        std::chrono::steady_clock::now() +
             repeated_task_state->repeat_interval,
         repeated_task_state->scheduled_task,
         repeated_task_state->repeated_task_id});
@@ -155,7 +155,7 @@ RepeatedTaskId Executor::ExecutorTimer::PostRepeatedTask(
     // 首次注册必须与首次入队放在同一临界区，避免调度线程看到不一致状态。
     active_repeated_task_ids_.insert(repeated_task_id);
     scheduled_tasks_.push(ScheduledTask{
-        std::chrono::high_resolution_clock::now() +
+        std::chrono::steady_clock::now() +
             repeated_task_state->repeat_interval,
         repeated_task_state->scheduled_task, repeated_task_id});
   }
@@ -180,7 +180,7 @@ void Executor::ExecutorTimer::RunLoop() {
     }
 
     const ScheduledTask next_scheduled_task = scheduled_tasks_.top();
-    const auto current_time = std::chrono::high_resolution_clock::now();
+    const auto current_time = std::chrono::steady_clock::now();
     if (next_scheduled_task.time_point > current_time) {
       // 等待最早到期任务的同时，允许停止信号或更早任务插队打断当前等待。
       scheduled_task_cv_.wait_until(

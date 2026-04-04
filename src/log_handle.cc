@@ -1,5 +1,7 @@
 #include "logger/log_handle.h"
 
+#include <chrono>
+
 #include "logger/sinks/sink.h"
 
 namespace logger {
@@ -34,7 +36,8 @@ void LogHandle::Log(SourceLocation loc, LoGLevel level, StringView message) {
     return;
   }
 
-  LogMsg msg(loc, level, message);
+  const LogMsg::Timestamp timestamp = std::chrono::system_clock::now();
+  LogMsg msg(loc, level, message, timestamp);
   Log_(msg);
 }
 } // namespace logger

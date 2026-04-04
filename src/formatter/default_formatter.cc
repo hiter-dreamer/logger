@@ -7,7 +7,7 @@ namespace logger
     void DefaultFormatter::Format(const LogMsg& msg,MemoryBuf* dest) {
         // [2021-01-01 12:00:00.000] [INFO] [file.cc:123] [pid:tid] message
         constexpr char kLogLevelStr[] = "TDIWEFO";
-        std::time_t now=std::time(nullptr);
+        std::time_t now=std::chrono::system_clock::to_time_t(msg.timestamp);
         std::tm tm;
         LocalTime(&tm,&now);
         char time_buf[32]={0};
