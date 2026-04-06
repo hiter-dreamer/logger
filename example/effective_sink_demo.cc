@@ -28,7 +28,7 @@ int main() {
               << std::endl;
     return 1;
   }
-  logger::EffectiveSink::Conf conf{
+  logger::EffectiveSink::Config conf{
       log_dir,
       "effective_demo",
       server_key.public_key,
@@ -39,7 +39,7 @@ int main() {
 
   const auto effective_sink = std::make_shared<logger::EffectiveSink>(conf);
   logger::LogHandle log_handle(effective_sink);
-  log_handle.SetLevel(logger::LoGLevel::kTrace);
+  log_handle.SetLevel(logger::LogLevel::kTrace);
 
   const std::string repeated_block =
       "compressible-demo-block-abcdefghijklmnopqrstuvwxyz-0123456789-"
@@ -53,14 +53,17 @@ int main() {
     raw_message_bytes += message.size();
     expected_ofs << message << '\n';
     log_handle.Log(logger::SourceLocation{__FILE__, __LINE__, __func__},
-                   logger::LoGLevel::kInfo, message);
+                   logger::LogLevel::kInfo, message);
   }
   effective_sink->Flush();
 
   size_t log_file_count = 0;
   size_t total_bytes = 0;
-  for (const auto& entry : std::filesystem::directory_iterator(log_dir)) {
-    if (entry.path().extension() == ".log") {
+  const std::filesystem::path business_dir =
+      log_dir / "logs" / conf.business_name;
+  for (const auto& entry : std::filesystem::recursive_directory_iterator(
+           business_dir)) {
+    if (entry.is_regular_file() && entry.path().extension() == ".log") {
       ++log_file_count;
       total_bytes += std::filesystem::file_size(entry.path());
       std::filesystem::copy_file(entry.path(), log_dir / "effective_demo_latest.log",

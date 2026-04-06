@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <mutex>
 #include <optional>
+#include <string>
 
 #include "compress/compress.h"
 #include "context/context.h"
@@ -17,17 +18,19 @@
 
 namespace logger {
 
+class EffectiveLogFileManager;
+
 class EffectiveSink final : public LogSink {
  public:
-  struct Conf {
+  struct Config {
     std::filesystem::path dir; // 文件目录
-    std::string prefix; // 文件名前缀，命名格式：{prefix}_{datatime}.log
-    std::string pub_key;              // 公钥
-    std::chrono::minutes interval{5}; // 淘汰间隔
-    megabytes single_size{4};         // 单个文件大小
-    megabytes total_size{100};        // 总文件大小
+    std::string business_name;        // 业务名称，目录结构：{dir}/{business}/{date}
+    std::string receiver_public_key;  // 接收端公钥
+    std::chrono::minutes trim_interval{5}; // 淘汰间隔
+    megabytes max_single_file_size{4};     // 单个文件大小
+    megabytes max_total_file_size{100};    // 总文件大小
   };
-  explicit EffectiveSink(Conf conf);
+  explicit EffectiveSink(Config config);
 
   ~EffectiveSink() override;
 
@@ -37,6 +40,12 @@ class EffectiveSink final : public LogSink {
 
   void Flush() override;
 
+  bool HasBackgroundError() const;
+
+  uint64_t GetBackgroundErrorCount() const;
+
+  std::string GetLastBackgroundError() const;
+
  private:
   enum class FlushState {
     kIdle,
@@ -44,55 +53,53 @@ class EffectiveSink final : public LogSink {
     kRunning,
   };
 
-  void SwapCachesLocked();
+  void SwapWriteCachesLocked();
 
   bool ShouldTriggerFlushLocked() const;
 
   bool ShouldForceFlushLocked() const;
 
-  bool ShouldApplyBackpressureLocked(size_t next_write_bytes) const;
+  bool ShouldBlockProducerLocked(size_t next_write_bytes) const;
 
   bool HasPendingFlushWorkLocked() const;
 
-  bool TryScheduleFlushLocked(bool force_flush);
+  bool TryStartFlushLocked(bool force_flush);
 
-  size_t GetMasterCacheLimitBytes() const;
+  size_t GetActiveCacheLimitBytes() const;
 
-  size_t GetTrackedLogSize() const;
+  size_t GetItemRecordSize(size_t payload_size) const;
 
-  size_t GetItemWireSize(size_t payload_size) const;
-
-  void InitTrackedLogSize();
-
-  void WriteItemToMasterCacheLocked(const void* data, uint32_t size);
+  void WriteItemToActiveCacheLocked(const void* data, uint32_t size);
 
   void PostFlushTask();
 
   void FlushSlaveCacheToFile();
 
-  std::filesystem::path ResolveLogFilePathLocked();
-
   void TrimLogFiles();
 
+  void RecordBackgroundError(const char* stage, const std::string& error_message);
+
  private:
-  Conf conf_;
+  Config config_;
   std::mutex mutex_;
-  std::mutex file_mutex_;
+  mutable std::mutex background_error_mutex_;
   std::unique_ptr<Formatter> formatter_;
-  ctx::ThreadPoolTag flush_threadpool_tag_{0};
-  ctx::ThreadPoolTag eliminate_threadpool_tag_{0};
+  ctx::ThreadPoolTag flush_worker_tag_{0};
+  ctx::ThreadPoolTag trim_worker_tag_{0};
   std::unique_ptr<crypt::Crypt> crypt_;
   std::unique_ptr<compress::Compression> compress_;
-  std::unique_ptr<MmapAux> master_cache_;
-  std::unique_ptr<MmapAux> slave_cache_;
-  std::filesystem::path log_file_path_;
-  std::string client_pub_key_;
+  std::unique_ptr<MmapAux> active_cache_;
+  std::unique_ptr<MmapAux> flush_cache_;
+  std::unique_ptr<EffectiveLogFileManager> log_file_manager_;
+  std::string local_public_key_;
   std::string compressed_buf_;
-  std::string encryped_buf_;
+  std::string encrypted_buf_;
+  std::string last_background_error_;
   std::atomic<bool> is_stopping_{false};
+  std::atomic<bool> has_background_error_{false};
+  std::atomic<uint64_t> background_error_count_{0};
   FlushState flush_state_{FlushState::kIdle};
-  std::optional<ctx::RepeatedTaskId> eliminate_task_id_;
-  std::atomic<size_t> tracked_log_size_{0};
+  std::optional<ctx::RepeatedTaskId> trim_task_id_;
 };
 
 } // namespace logger

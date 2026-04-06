@@ -58,7 +58,7 @@ int main() {
     for (size_t index = 0; index < decoded_items.size(); ++index) {
       const EffectiveMsg& item = decoded_items[index];
       const bool item_ok =
-          item.level() == static_cast<int>(logger::LoGLevel::kInfo) &&
+          item.level() == static_cast<int>(logger::LogLevel::kInfo) &&
           item.file_name() == "effective_sink_demo.cc" &&
           item.func_name() == "main" &&
           item.line() == 55 &&

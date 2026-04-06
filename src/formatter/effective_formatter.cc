@@ -1,12 +1,17 @@
 #include "logger/formatter/effective_formatter.h"
 
 #include <chrono>
+#include <stdexcept>
 
 #include "proto/effective_msg.pb.h"
-#include "utils/sys_util.h"
+#include "utils/sys_utils.h"
 
 namespace logger {
 void EffectiveFormatter::Format(const LogMsg& msg, MemoryBuf* dest) {
+  if (dest == nullptr) {
+    throw std::invalid_argument("EffectiveFormatter::Format dest is null");
+  }
+  dest->clear();
   EffectiveMsg effective_msg;
   effective_msg.set_level(static_cast<int>(msg.level));
   effective_msg.set_timestamp(

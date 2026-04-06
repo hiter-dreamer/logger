@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <string>
 
 namespace logger {
 // MmapAux manages a file-backed memory region for append-style binary storage.
@@ -57,15 +58,11 @@ private:
 
   void EnsureCapacity_(size_t new_size);
 
-  size_t Capacity_() const noexcept;
-
-  bool TryMap_(size_t capacity);
+  bool TryMap_(size_t capacity, std::string* error_message);
 
   void Unmap_();
 
   void Sync_();
-
-  bool IsValid_() const;
 
   MmapHeader *Header_() const;
   size_t PayloadCapacity_() const noexcept;

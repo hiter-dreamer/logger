@@ -29,21 +29,21 @@ public:
 
   LogHandle &operator=(const LogHandle &) = delete;
   // level
-  void SetLevel(LoGLevel level);
+  void SetLevel(LogLevel level);
 
-  LoGLevel GetLevel() const;
+  LogLevel GetLevel() const;
 
-  void Log(SourceLocation loc, LoGLevel level, StringView message);
+  void Log(SourceLocation loc, LogLevel level, StringView message);
 
 protected:
-  bool ShouldLog_(LoGLevel level) const noexcept {
+  bool ShouldLog_(LogLevel level) const noexcept {
     return level >= level_ && !sinks_.empty();
   }
 
   void Log_(const LogMsg &log_msg);
 
 private:
-  std::atomic<LoGLevel> level_;
+  std::atomic<LogLevel> level_;
   std::vector<LogSinkPtr> sinks_;
 };
 } // namespace logger

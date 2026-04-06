@@ -1,172 +1,169 @@
 #include "logger/sinks/effective_sink.h"
 
-#include <algorithm>
+#include <cstdio>
 #include <cstring>
-#include <ctime>
-#include <fstream>
 #include <sstream>
 #include <stdexcept>
-#include <vector>
 
-#include "compress/zlib_compress.h"
 #include "compress/zstd_compress.h"
 #include "context/executor.h"
 #include "crypt/aes_crypt.h"
 #include "logger/formatter/effective_formatter.h"
 #include "logger/internal_log.h"
-#include "utils/defer.h"
-#include "utils/file_util.h"
-#include "utils/sys_util.h"
+#include "logger/sinks/effective_log_file_manager.h"
+#include "utils/sys_utils.h"
 #include "utils/timer_count.h"
 
 namespace logger {
 
 namespace {
 
-constexpr uint64_t kFileThreadPoolTagValue = 10086;
-constexpr uint64_t kEliminateThreadPoolTagValue = 10087;
+constexpr uint64_t kFlushWorkerTagValue = 10086;
+constexpr uint64_t kTrimWorkerTagValue = 10087;
 constexpr uint64_t kInfiniteRepeatCount = static_cast<uint64_t>(-1);
 constexpr double kFlushTriggerRatio = 0.6;
 constexpr double kFlushForceRatio = 0.8;
-constexpr size_t kMasterCacheLimitFactor = 2;
+constexpr size_t kActiveCacheLimitFactor = 2;
 constexpr size_t kEncryptOverheadBytes = 16;
-
-std::string BuildFileWriteErrorMessage(const char* stage,
-                                       const std::filesystem::path& file_path,
-                                       size_t chunk_size, size_t pub_key_size) {
-  std::ostringstream message_stream;
-  message_stream << "EffectiveSink::FlushSlaveCacheToFile " << stage
-                 << " failed, file_path=" << file_path.string()
-                 << ", chunk_size=" << chunk_size
-                 << ", pub_key_size=" << pub_key_size;
-  return message_stream.str();
-}
 
 } // namespace
 
-EffectiveSink::EffectiveSink(Conf conf) : conf_(std::move(conf)) {
+EffectiveSink::EffectiveSink(Config config) : config_(std::move(config)) {
   LOG_INFO(
       "EffectiveSink: "
-      "dir={},prefix={},pub_key={},interval={},single_size={},total_size={}",
-      conf_.dir.string(), conf_.prefix, conf_.pub_key, conf_.interval.count(),
-      conf_.single_size.count(), conf_.total_size.count());
+      "dir={},business_name={},receiver_public_key_size={},trim_interval={},max_single_file_size={},max_total_file_size={}",
+      config_.dir.string(), config_.business_name,
+      config_.receiver_public_key.size(), config_.trim_interval.count(),
+      config_.max_single_file_size.count(), config_.max_total_file_size.count());
 
-  if (!std::filesystem::exists(conf_.dir)) {
-    std::filesystem::create_directories(conf_.dir);
+  if (!std::filesystem::exists(config_.dir)) {
+    std::filesystem::create_directories(config_.dir);
   }
-  flush_threadpool_tag_ =
-      EXECUTOR.AddThreadPool(ctx::ThreadPoolTag{kFileThreadPoolTagValue});
-  eliminate_threadpool_tag_ =
-      EXECUTOR.AddThreadPool(ctx::ThreadPoolTag{kEliminateThreadPoolTagValue});
+
+  flush_worker_tag_ =
+      EXECUTOR.AddThreadPool(ctx::ThreadPoolTag{kFlushWorkerTagValue});
+  trim_worker_tag_ =
+      EXECUTOR.AddThreadPool(ctx::ThreadPoolTag{kTrimWorkerTagValue});
+
   formatter_ = std::make_unique<EffectiveFormatter>();
-  const crypt::ECDHKeyPair ecdh_key = crypt::GenECDHKey();
-  const std::string client_pri = ecdh_key.private_key;
-  client_pub_key_ = ecdh_key.public_key;
-  LOG_INFO("EffectiveSink:client pub size {}", client_pub_key_.size());
-  const std::string share_secret =
-      crypt::GenECDHSharedSecret(client_pri, conf_.pub_key);
-  crypt_ = std::make_unique<crypt::AESCrypt>(share_secret);
+  const crypt::ECDHKeyPair ecdh_key_pair = crypt::GenECDHKey();
+  const std::string local_private_key = ecdh_key_pair.private_key;
+  local_public_key_ = ecdh_key_pair.public_key;
+  const std::string shared_secret = crypt::GenECDHSharedSecret(
+      local_private_key, config_.receiver_public_key);
+
+  crypt_ = std::make_unique<crypt::AESCrypt>(shared_secret);
   compress_ = std::make_unique<compress::ZstdCompress>();
-  master_cache_ = std::make_unique<MmapAux>(conf_.dir / "master_cache");
-  slave_cache_ = std::make_unique<MmapAux>(conf_.dir / "slave_cache");
-  if (!master_cache_ || !slave_cache_) {
-    throw std::runtime_error("EffectiveSink:EffectiveSink create mmap failed!");
-  }
-  InitTrackedLogSize();
-  if (!slave_cache_->Empty()) {
+  active_cache_ = std::make_unique<MmapAux>(config_.dir / "active_cache");
+  flush_cache_ = std::make_unique<MmapAux>(config_.dir / "flush_cache");
+  log_file_manager_ = std::make_unique<EffectiveLogFileManager>(
+      config_.dir, config_.business_name, config_.max_single_file_size,
+      config_.max_total_file_size);
+  log_file_manager_->RecoverTrackedFileSize();
+
+  if (!flush_cache_->Empty()) {
     flush_state_ = FlushState::kScheduled;
     PostFlushTask();
-    WAIT_TASK_IDLE(flush_threadpool_tag_);
+    WAIT_TASK_IDLE(flush_worker_tag_);
   }
 
-  bool need_post_recovered_flush = false;
+  bool should_post_recovered_flush = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (TryScheduleFlushLocked(true)) {
-      need_post_recovered_flush = true;
-    }
+    should_post_recovered_flush = TryStartFlushLocked(true);
   }
-  if (need_post_recovered_flush) {
+  if (should_post_recovered_flush) {
     PostFlushTask();
   }
   if (flush_state_ != FlushState::kIdle) {
-    WAIT_TASK_IDLE(flush_threadpool_tag_);
+    WAIT_TASK_IDLE(flush_worker_tag_);
   }
-  eliminate_task_id_ = POST_REPEATED_TASK(
-      eliminate_threadpool_tag_, [this]() { TrimLogFiles(); }, conf_.interval,
+
+  trim_task_id_ = POST_REPEATED_TASK(
+      trim_worker_tag_,
+      [this]() {
+        try {
+          TrimLogFiles();
+        } catch (const std::exception& ex) {
+          RecordBackgroundError("trim", ex.what());
+        } catch (...) {
+          RecordBackgroundError("trim", "unknown exception");
+        }
+      },
+      config_.trim_interval,
       kInfiniteRepeatCount);
 }
 
 EffectiveSink::~EffectiveSink() {
   is_stopping_.store(true);
-  if (eliminate_task_id_.has_value()) {
-    EXECUTOR.CancelRepeatedTask(eliminate_task_id_.value());
+  if (trim_task_id_.has_value()) {
+    EXECUTOR.CancelRepeatedTask(trim_task_id_.value());
   }
-  // 析构时强制把 master/slave 两侧残留数据都刷完。
   Flush();
-  WAIT_TASK_IDLE(flush_threadpool_tag_);
-  WAIT_TASK_IDLE(eliminate_threadpool_tag_);
+  WAIT_TASK_IDLE(flush_worker_tag_);
+  WAIT_TASK_IDLE(trim_worker_tag_);
 }
 
 void EffectiveSink::Log(const LogMsg& msg) {
-  static thread_local MemoryBuf buf;
+  static thread_local MemoryBuf formatted_buf;
   while (true) {
-    bool need_post_flush_task = false;
-    bool need_backpressure = false;
+    bool should_post_flush_task = false;
+    bool should_block_producer = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      formatter_->Format(msg, &buf);
-      const size_t compressed_bound = compress_->CompressBound(buf.size());
+      formatted_buf.clear();
+      formatter_->Format(msg, &formatted_buf);
+      const size_t compressed_bound =
+          compress_->CompressBound(formatted_buf.size());
       const size_t estimated_write_bytes =
-          GetItemWireSize(compressed_bound + kEncryptOverheadBytes);
-      // 先按最坏写入上界做判断，避免在 MmapAux 自动扩容后才发现已经过载。
-      if (ShouldApplyBackpressureLocked(estimated_write_bytes)) {
-        need_backpressure = true;
+          GetItemRecordSize(compressed_bound + kEncryptOverheadBytes);
+      if (ShouldBlockProducerLocked(estimated_write_bytes)) {
+        should_block_producer = true;
       } else {
-        if (master_cache_->Empty()) {
-          // 新的一段连续数据流开始前，先重置压缩流状态。
+        if (active_cache_->Empty()) {
           compress_->ResetCompressStream();
           compress_->ResetDecompressStream();
         }
 
         compressed_buf_.resize(compressed_bound);
-        const size_t compressed_size =
-            compress_->Compress(buf.data(), buf.size(), compressed_buf_.data(),
-                                compressed_buf_.size());
+        const size_t compressed_size = compress_->Compress(
+            formatted_buf.data(), formatted_buf.size(), compressed_buf_.data(),
+            compressed_buf_.size());
         if (compressed_size == 0) {
           LOG_ERROR("EffectiveSink::Log: compress failed, msg_size={}",
-                    buf.size());
+                    formatted_buf.size());
           return;
         }
         compressed_buf_.resize(compressed_size);
 
-        encryped_buf_.clear();
-        encryped_buf_.reserve(compressed_size + kEncryptOverheadBytes);
-        crypt_->Encrypt(compressed_buf_.data(), compressed_size, encryped_buf_);
-        if (encryped_buf_.empty()) {
+        encrypted_buf_.clear();
+        encrypted_buf_.reserve(compressed_size + kEncryptOverheadBytes);
+        crypt_->Encrypt(compressed_buf_.data(), compressed_size,
+                        encrypted_buf_);
+        if (encrypted_buf_.empty()) {
           LOG_ERROR("EffectiveSink::Log: encrypt failed, compressed_size={}",
                     compressed_size);
           return;
         }
-        WriteItemToMasterCacheLocked(
-            encryped_buf_.data(), static_cast<uint32_t>(encryped_buf_.size()));
-        // 只有从 idle 切到 scheduled 的那一次才真正投递 flush 任务。
-        need_post_flush_task = TryScheduleFlushLocked(false);
+        WriteItemToActiveCacheLocked(
+            encrypted_buf_.data(), static_cast<uint32_t>(encrypted_buf_.size()));
+        should_post_flush_task = TryStartFlushLocked(false);
       }
     }
-    if (need_post_flush_task) {
+
+    if (should_post_flush_task) {
       PostFlushTask();
       return;
     }
-    if (!need_backpressure) {
+    if (!should_block_producer) {
       return;
     }
-    WAIT_TASK_IDLE(flush_threadpool_tag_);
+    WAIT_TASK_IDLE(flush_worker_tag_);
   }
 }
 
 void EffectiveSink::SetFormatter(std::unique_ptr<Formatter> formatter) {
-  if (!formatter) {
+  if (formatter == nullptr) {
     throw std::invalid_argument(
         "EffectiveSink::SetFormatter formatter is null");
   }
@@ -177,236 +174,176 @@ void EffectiveSink::SetFormatter(std::unique_ptr<Formatter> formatter) {
 void EffectiveSink::Flush() {
   TimerCount("Flush");
   while (true) {
-    bool need_post_flush_task = false;
+    bool should_post_flush_task = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (!HasPendingFlushWorkLocked()) {
         break;
       }
-      need_post_flush_task = TryScheduleFlushLocked(true);
+      should_post_flush_task = TryStartFlushLocked(true);
     }
-    if (need_post_flush_task) {
+    if (should_post_flush_task) {
       PostFlushTask();
     }
-    WAIT_TASK_IDLE(flush_threadpool_tag_);
+    WAIT_TASK_IDLE(flush_worker_tag_);
   }
 }
 
-void EffectiveSink::SwapCachesLocked() {
-  std::swap(master_cache_, slave_cache_);
+bool EffectiveSink::HasBackgroundError() const {
+  return has_background_error_.load();
+}
+
+uint64_t EffectiveSink::GetBackgroundErrorCount() const {
+  return background_error_count_.load();
+}
+
+std::string EffectiveSink::GetLastBackgroundError() const {
+  std::lock_guard<std::mutex> lock(background_error_mutex_);
+  return last_background_error_;
+}
+
+void EffectiveSink::SwapWriteCachesLocked() {
+  std::swap(active_cache_, flush_cache_);
 }
 
 bool EffectiveSink::ShouldTriggerFlushLocked() const {
-  return master_cache_->GetRatio() >= kFlushTriggerRatio;
+  return active_cache_->GetRatio() >= kFlushTriggerRatio;
 }
 
 bool EffectiveSink::ShouldForceFlushLocked() const {
-  return master_cache_->GetRatio() >= kFlushForceRatio;
+  return active_cache_->GetRatio() >= kFlushForceRatio;
 }
 
-bool EffectiveSink::ShouldApplyBackpressureLocked(
-    size_t next_write_bytes) const {
+bool EffectiveSink::ShouldBlockProducerLocked(size_t next_write_bytes) const {
   if (flush_state_ == FlushState::kIdle) {
     return false;
   }
-  return master_cache_->Size() + next_write_bytes > GetMasterCacheLimitBytes();
+  return active_cache_->Size() + next_write_bytes > GetActiveCacheLimitBytes();
 }
 
 bool EffectiveSink::HasPendingFlushWorkLocked() const {
-  return flush_state_ != FlushState::kIdle || !master_cache_->Empty();
+  return flush_state_ != FlushState::kIdle || !active_cache_->Empty();
 }
 
-bool EffectiveSink::TryScheduleFlushLocked(bool force_flush) {
+bool EffectiveSink::TryStartFlushLocked(bool force_flush) {
   if (flush_state_ != FlushState::kIdle) {
     return false;
   }
-  if (master_cache_->Empty()) {
+  if (active_cache_->Empty()) {
     return false;
   }
+
   const bool should_flush = force_flush || is_stopping_.load() ||
                             ShouldForceFlushLocked() ||
                             ShouldTriggerFlushLocked() ||
-                            master_cache_->Size() >= GetMasterCacheLimitBytes();
+                            active_cache_->Size() >= GetActiveCacheLimitBytes();
   if (!should_flush) {
     return false;
   }
-  // swap 后新的 slave 只会被后台线程消费，master 继续留给前台写入。
-  SwapCachesLocked();
+
+  SwapWriteCachesLocked();
   flush_state_ = FlushState::kScheduled;
   return true;
 }
 
-size_t EffectiveSink::GetMasterCacheLimitBytes() const {
-  const bytes single_bytes = space_cast<bytes>(conf_.single_size);
-  return single_bytes.count() * kMasterCacheLimitFactor;
+size_t EffectiveSink::GetActiveCacheLimitBytes() const {
+  const bytes single_bytes = space_cast<bytes>(config_.max_single_file_size);
+  return single_bytes.count() * kActiveCacheLimitFactor;
 }
 
-size_t EffectiveSink::GetTrackedLogSize() const {
-  return tracked_log_size_.load();
-}
-
-size_t EffectiveSink::GetItemWireSize(size_t payload_size) const {
+size_t EffectiveSink::GetItemRecordSize(size_t payload_size) const {
   return sizeof(EffectiveItemHeader) + payload_size;
 }
 
-void EffectiveSink::InitTrackedLogSize() {
-  size_t total_size = 0;
-  for (const auto& entry : std::filesystem::directory_iterator(conf_.dir)) {
-    if (entry.path().extension() == ".log") {
-      total_size += fs::GetFileSize(entry.path());
-    }
-  }
-  tracked_log_size_.store(total_size);
-}
-
-void EffectiveSink::WriteItemToMasterCacheLocked(const void* data,
+void EffectiveSink::WriteItemToActiveCacheLocked(const void* data,
                                                  uint32_t size) {
   EffectiveItemHeader item_header;
   item_header.size = size;
-  master_cache_->Push(&item_header, sizeof(item_header));
-  master_cache_->Push(data, size);
+  active_cache_->Push(&item_header, sizeof(item_header));
+  active_cache_->Push(data, size);
 }
 
 void EffectiveSink::PostFlushTask() {
-  POST_TASK(flush_threadpool_tag_, [this]() { FlushSlaveCacheToFile(); });
+  POST_TASK(flush_worker_tag_, [this]() {
+    try {
+      FlushSlaveCacheToFile();
+    } catch (const std::exception& ex) {
+      RecordBackgroundError("flush", ex.what());
+    } catch (...) {
+      RecordBackgroundError("flush", "unknown exception");
+    }
+  });
 }
 
 void EffectiveSink::FlushSlaveCacheToFile() {
   TimerCount("FlushSlaveCacheToFile");
   size_t chunk_size = 0;
-  std::filesystem::path file_path;
+  const void* chunk_data = nullptr;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (flush_state_ == FlushState::kIdle) {
       return;
     }
-    if (slave_cache_->Empty()) {
+    if (flush_cache_->Empty()) {
       flush_state_ = FlushState::kIdle;
       return;
     }
-    // 进入 running 后，本轮 slave 生命周期只由当前 flush 任务负责。
     flush_state_ = FlushState::kRunning;
-    chunk_size = slave_cache_->Size();
-    file_path = ResolveLogFilePathLocked();
+    chunk_size = flush_cache_->Size();
+    chunk_data = flush_cache_->Data();
   }
 
   EffectiveChunkHeader chunk_header;
   chunk_header.size = chunk_size;
-  if (client_pub_key_.size() > sizeof(chunk_header.pub_key)) {
-    throw std::runtime_error(BuildFileWriteErrorMessage(
-        "pub_key_too_long", file_path, chunk_size, client_pub_key_.size()));
+  if (local_public_key_.size() > sizeof(chunk_header.pub_key)) {
+    std::ostringstream message_stream;
+    message_stream
+        << "EffectiveSink::FlushSlaveCacheToFile public_key_too_long failed, dir="
+        << config_.dir.string() << ", chunk_size=" << chunk_size
+        << ", public_key_size=" << local_public_key_.size();
+    throw std::runtime_error(message_stream.str());
   }
-  chunk_header.pub_key_size = static_cast<uint16_t>(client_pub_key_.size());
-  std::memcpy(chunk_header.pub_key, client_pub_key_.data(),
-              client_pub_key_.size());
-  {
-    std::lock_guard<std::mutex> file_lock(file_mutex_);
-    std::ofstream ofs(file_path, std::ios::binary | std::ios::app);
-    if (!ofs.is_open()) {
-      throw std::runtime_error(BuildFileWriteErrorMessage(
-          "open", file_path, chunk_size, client_pub_key_.size()));
-    }
-    ofs.write(reinterpret_cast<char*>(&chunk_header), sizeof(chunk_header));
-    if (!ofs.good()) {
-      throw std::runtime_error(BuildFileWriteErrorMessage(
-          "write_chunk_header", file_path, chunk_size, client_pub_key_.size()));
-    }
-    ofs.write(reinterpret_cast<char*>(slave_cache_->Data()), chunk_header.size);
-    if (!ofs.good()) {
-      throw std::runtime_error(
-          BuildFileWriteErrorMessage("write_chunk_payload", file_path,
-                                     chunk_size, client_pub_key_.size()));
-    }
-  }
+  chunk_header.pub_key_size = static_cast<uint16_t>(local_public_key_.size());
+  std::memcpy(chunk_header.pub_key, local_public_key_.data(),
+              local_public_key_.size());
+  log_file_manager_->AppendChunk(chunk_header, chunk_data);
 
-  bool need_post_next_flush = false;
+  bool should_post_next_flush = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    slave_cache_->Clear();
-    tracked_log_size_.fetch_add(sizeof(chunk_header) + chunk_header.size);
+    flush_cache_->Clear();
     flush_state_ = FlushState::kIdle;
-    // 当前轮次刷完后，如果 master 已经继续积压，则立刻接力下一轮。
-    need_post_next_flush = TryScheduleFlushLocked(false);
+    should_post_next_flush = TryStartFlushLocked(false);
   }
-  if (need_post_next_flush) {
+  if (should_post_next_flush) {
     PostFlushTask();
   }
-}
-
-std::filesystem::path EffectiveSink::ResolveLogFilePathLocked() {
-  auto build_date_time_path = [this]() -> std::filesystem::path {
-    std::time_t now = std::time(nullptr);
-    std::tm tm;
-    LocalTime(&tm, &now);
-    char time_buf[32] = {0};
-    std::strftime(time_buf, sizeof(time_buf), "%Y%m%d%H%M%S", &tm);
-    return (conf_.dir / (conf_.prefix + "_" + time_buf));
-  };
-  if (log_file_path_.empty()) {
-    log_file_path_ = build_date_time_path().string() + ".log";
-  } else {
-    const size_t file_size = fs::GetFileSize(log_file_path_);
-    const bytes single_bytes = space_cast<bytes>(conf_.single_size);
-    if (file_size > single_bytes.count()) {
-      const auto date_time_path = build_date_time_path();
-      const auto file_path = date_time_path.string() + ".log";
-      if (std::filesystem::exists(file_path)) {
-        int index = 0;
-        for (auto& p : std::filesystem::directory_iterator(conf_.dir)) {
-          if (p.path().filename().string().find(date_time_path.string()) !=
-              std::string::npos) {
-            ++index;
-          }
-        }
-        log_file_path_ =
-            date_time_path.string() + "_" + std::to_string(index) + ".log";
-      } else {
-        log_file_path_ = file_path;
-      }
-    }
-  }
-  LOG_INFO("EffectiveSink::ResolveLogFilePathLocked: log_file_path={}",
-           log_file_path_.string());
-  return log_file_path_;
 }
 
 void EffectiveSink::TrimLogFiles() {
   if (is_stopping_.load()) {
     return;
   }
-  const size_t total_bytes = space_cast<bytes>(conf_.total_size).count();
-  // 先用增量统计做快速判断，只有超阈值时才回目录做一次全量校正。
-  if (GetTrackedLogSize() <= total_bytes) {
-    return;
-  }
-  LOG_INFO("EffectiveSink::TrimLogFiles: start");
-  std::lock_guard<std::mutex> file_lock(file_mutex_);
-  std::vector<std::filesystem::path> files;
-  size_t used_bytes = 0;
-  for (auto& p : std::filesystem::directory_iterator(conf_.dir)) {
-    if (p.path().extension() == ".log") {
-      files.push_back(p.path());
-      used_bytes += fs::GetFileSize(p.path());
-    }
-  }
+  log_file_manager_->TrimLogFiles();
+}
 
-  std::sort(
-      files.begin(), files.end(),
-      [](const std::filesystem::path& lhs, const std::filesystem::path& rhs) {
-        return std::filesystem::last_write_time(lhs) >
-               std::filesystem::last_write_time(rhs);
-      });
-
-  size_t remain_bytes = used_bytes;
-  for (auto it = files.rbegin(); it != files.rend(); ++it) {
-    const size_t file_size = fs::GetFileSize(*it);
-    if (remain_bytes > total_bytes) {
-      LOG_INFO("EffectiveSink::TrimLogFiles: remove file={}", it->string());
-      std::filesystem::remove(*it);
-      remain_bytes -= file_size;
-    }
+void EffectiveSink::RecordBackgroundError(const char* stage,
+                                          const std::string& error_message) {
+  std::ostringstream message_stream;
+  message_stream
+      << "EffectiveSink background task failed, stage=" << stage
+      << ", dir=" << config_.dir.string()
+      << ", business_name=" << config_.business_name
+      << ", error=" << error_message;
+  const std::string full_error_message = message_stream.str();
+  {
+    std::lock_guard<std::mutex> lock(background_error_mutex_);
+    last_background_error_ = full_error_message;
   }
-  tracked_log_size_.store(remain_bytes);
+  has_background_error_.store(true);
+  background_error_count_.fetch_add(1);
+  std::fprintf(stderr, "%s\n", full_error_message.c_str());
+  std::fflush(stderr);
 }
 
 } // namespace logger

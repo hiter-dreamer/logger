@@ -1,10 +1,16 @@
 #include "formatter/default_formatter.h"
 
-#include "utils/sys_util.h"
+#include <stdexcept>
+
+#include "utils/sys_utils.h"
 
 namespace logger
 {
     void DefaultFormatter::Format(const LogMsg& msg,MemoryBuf* dest) {
+        if (dest == nullptr) {
+            throw std::invalid_argument("DefaultFormatter::Format dest is null");
+        }
+        dest->clear();
         // [2021-01-01 12:00:00.000] [INFO] [file.cc:123] [pid:tid] message
         constexpr char kLogLevelStr[] = "TDIWEFO";
         std::time_t now=std::chrono::system_clock::to_time_t(msg.timestamp);

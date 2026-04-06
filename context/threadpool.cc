@@ -1,5 +1,8 @@
 #include "context/threadpool.h"
 
+#include <cstdio>
+#include <exception>
+
 namespace logger {
 namespace ctx {
 void ThreadPool::AddThread() {
@@ -23,7 +26,15 @@ void ThreadPool::AddThread() {
         task = std::move(this->tasks_.front());
         this->tasks_.pop();
       }
-      task();
+      try {
+        task();
+      } catch (const std::exception& ex) {
+        std::fprintf(stderr, "ThreadPool task failed: %s\n", ex.what());
+        std::fflush(stderr);
+      } catch (...) {
+        std::fprintf(stderr, "ThreadPool task failed: unknown exception\n");
+        std::fflush(stderr);
+      }
     }
   };
   this->workers_threads_.emplace_back(std::move(func));

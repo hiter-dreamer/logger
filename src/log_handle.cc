@@ -5,12 +5,12 @@
 #include "logger/sinks/sink.h"
 
 namespace logger {
-LogHandle::LogHandle(LogSinkPtr sink) : level_(LoGLevel::kInfo) {
+LogHandle::LogHandle(LogSinkPtr sink) : level_(LogLevel::kInfo) {
   if (sink) {
     sinks_.push_back(std::move(sink));
   }
 }
-LogHandle::LogHandle(LogSinkPtrList sinks) : level_(LoGLevel::kInfo) {
+LogHandle::LogHandle(LogSinkPtrList sinks) : level_(LogLevel::kInfo) {
   sinks_.reserve(sinks.size());
   for (const auto &sink : sinks) {
     if (sink) {
@@ -19,9 +19,9 @@ LogHandle::LogHandle(LogSinkPtrList sinks) : level_(LoGLevel::kInfo) {
   }
 }
 
-void LogHandle::SetLevel(LoGLevel level) { level_ = level; }
+void LogHandle::SetLevel(LogLevel level) { level_ = level; }
 
-LoGLevel LogHandle::GetLevel() const { return level_; }
+LogLevel LogHandle::GetLevel() const { return level_; }
 
 void LogHandle::Log_(const LogMsg &log_msg) {
   for (const auto &sink : sinks_) {
@@ -31,7 +31,7 @@ void LogHandle::Log_(const LogMsg &log_msg) {
   }
 }
 
-void LogHandle::Log(SourceLocation loc, LoGLevel level, StringView message) {
+void LogHandle::Log(SourceLocation loc, LogLevel level, StringView message) {
   if (!ShouldLog_(level)) {
     return;
   }

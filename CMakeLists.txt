@@ -51,9 +51,11 @@ set(LOGGER_SOURCES
   src/formatter/effective_formatter.cc
   src/sinks/console_sink.cc
   src/sinks/effective_decoder.cc
+  src/sinks/effective_log_file_manager.cc
+  src/sinks/multi_sink.cc
   src/sinks/effective_sink.cc
   utils/file_util.cc
-  utils/sys_util.cc
+  utils/sys_utils.cc
 )
 
 add_library(logger STATIC ${LOGGER_SOURCES})
@@ -106,6 +108,8 @@ add_logger_example(compress_demo example/compress_demo.cc)
 add_logger_example(effective_sink_demo example/effective_sink_demo.cc)
 
 add_logger_example(effective_sink_reader_demo example/effective_sink_reader_demo.cc)
+
+add_logger_example(multi_sink_demo example/multi_sink_demo.cc)
 
 add_executable(openssl_demo example/openssl_demo.cc)
 target_link_libraries(openssl_demo PRIVATE OpenSSL::SSL)

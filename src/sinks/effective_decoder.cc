@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -14,6 +15,11 @@
 namespace logger {
 
 namespace {
+
+constexpr size_t kMaxChunkPayloadBytes = 8 * 1024 * 1024;
+constexpr size_t kGcmNonceBytes = 12;
+constexpr size_t kGcmTagBytes = 16;
+constexpr size_t kMinGcmBase64PayloadBytes = 40;
 
 std::string BuildDecodeErrorMessage(const char* stage,
                                     const std::filesystem::path& file_path,
@@ -53,6 +59,22 @@ void ValidateChunkHeader(const EffectiveChunkHeader& header,
   }
 }
 
+void ValidateChunkPayloadSize(uint64_t chunk_size,
+                              size_t remaining_file_bytes,
+                              const std::filesystem::path& file_path,
+                              size_t offset) {
+  if (chunk_size > remaining_file_bytes) {
+    throw std::runtime_error(
+        BuildDecodeErrorMessage("chunk_payload_exceeds_remaining_file",
+                                file_path, offset));
+  }
+  if (chunk_size > kMaxChunkPayloadBytes) {
+    throw std::runtime_error(
+        BuildDecodeErrorMessage("chunk_payload_exceeds_decoder_limit",
+                                file_path, offset));
+  }
+}
+
 void ValidateItemHeader(const EffectiveItemHeader& header,
                         const std::filesystem::path& file_path, size_t offset) {
   if (header.magic != EffectiveItemHeader::kMagic) {
@@ -62,6 +84,10 @@ void ValidateItemHeader(const EffectiveItemHeader& header,
   if (header.version != EffectiveItemHeader::kVersion) {
     throw std::runtime_error(
         BuildDecodeErrorMessage("invalid_item_version", file_path, offset));
+  }
+  if (header.size < kMinGcmBase64PayloadBytes) {
+    throw std::runtime_error(BuildDecodeErrorMessage(
+        "item_payload_too_small_for_gcm", file_path, offset));
   }
 }
 
@@ -75,6 +101,7 @@ DecodeEffectiveLogFile(const std::filesystem::path& file_path,
     throw std::runtime_error(
         BuildDecodeErrorMessage("open", file_path, 0));
   }
+  const size_t file_size = std::filesystem::file_size(file_path);
 
   std::vector<DecodedEffectiveChunk> decoded_chunks;
   size_t file_offset = 0;
@@ -91,8 +118,10 @@ DecodeEffectiveLogFile(const std::filesystem::path& file_path,
     }
     ValidateChunkHeader(chunk_header, file_path, file_offset);
     file_offset += sizeof(chunk_header);
+    ValidateChunkPayloadSize(chunk_header.size, file_size - file_offset,
+                             file_path, file_offset);
 
-    std::string chunk_payload(chunk_header.size, '\0');
+    std::string chunk_payload(static_cast<size_t>(chunk_header.size), '\0');
     ifs.read(chunk_payload.data(), static_cast<std::streamsize>(chunk_payload.size()));
     if (!ifs.good()) {
       throw std::runtime_error(
@@ -132,10 +161,24 @@ DecodeEffectiveLogFile(const std::filesystem::path& file_path,
       }
 
       const char* encrypted_data = chunk_payload.data() + chunk_offset;
-      const std::string compressed_data =
-          cryptor.Decrypt(encrypted_data, item_header.size);
-      const std::string serialized_message =
-          compressor.Decompress(compressed_data.data(), compressed_data.size());
+      std::string compressed_data;
+      try {
+        compressed_data = cryptor.Decrypt(encrypted_data, item_header.size);
+      } catch (const std::exception&) {
+        throw std::runtime_error(BuildDecodeErrorMessage(
+            "decrypt_item_payload", file_path,
+            file_offset - chunk_payload.size() + chunk_offset));
+      }
+
+      std::string serialized_message;
+      try {
+        serialized_message =
+            compressor.Decompress(compressed_data.data(), compressed_data.size());
+      } catch (const std::exception&) {
+        throw std::runtime_error(BuildDecodeErrorMessage(
+            "decompress_item_payload", file_path,
+            file_offset - chunk_payload.size() + chunk_offset));
+      }
 
       EffectiveMsg parsed_message;
       if (!parsed_message.ParseFromArray(serialized_message.data(),

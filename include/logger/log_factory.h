@@ -10,7 +10,7 @@ class LogFactory {
   LogFactory(const LogFactory&) = delete;
   LogFactory& operator=(const LogFactory&) = delete;
 
-  static LogFactory& getInstance();
+  static LogFactory& GetInstance();
 
   VariadicLogHandle& GetLogHandle();
 

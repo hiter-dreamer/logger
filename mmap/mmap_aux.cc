@@ -1,12 +1,17 @@
 #include "mmap/mmap_aux.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <system_error>
 
 #include "utils/defer.h"
 #include "utils/file_util.h"
-#include "utils/sys_util.h"
+#include "utils/sys_utils.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -20,6 +25,25 @@ namespace logger {
 namespace {
 
 constexpr size_t kDefaultCapacity = 512 * 1024;
+
+std::string BuildMmapErrorMessage(const std::filesystem::path& file_path,
+                                  const char* stage, size_t capacity,
+                                  const std::string& detail) {
+  std::ostringstream message_stream;
+  message_stream << "MmapAux " << stage << " failed, file_path="
+                 << file_path.string() << ", capacity=" << capacity
+                 << ", detail=" << detail;
+  return message_stream.str();
+}
+
+std::string BuildSimpleMmapErrorMessage(const std::filesystem::path& file_path,
+                                        const char* stage,
+                                        const std::string& detail) {
+  std::ostringstream message_stream;
+  message_stream << "MmapAux " << stage << " failed, file_path="
+                 << file_path.string() << ", detail=" << detail;
+  return message_stream.str();
+}
 
 bool FitsU32_(size_t value) {
   return value <= static_cast<size_t>(std::numeric_limits<uint32_t>::max());
@@ -44,7 +68,12 @@ MmapAux::MmapAux(fpath file_path)
 }
 
 MmapAux::~MmapAux() {
-  Sync_();
+  try {
+    Sync_();
+  } catch (const std::exception& ex) {
+    std::fprintf(stderr, "MmapAux destructor sync failed: %s\n", ex.what());
+    std::fflush(stderr);
+  }
   Unmap_();
 }
 
@@ -61,8 +90,10 @@ void MmapAux::Reserve_(size_t new_size) {
   Sync_();
   Unmap_();
 
-  if (!TryMap_(new_size)) {
-    return;
+  std::string error_message;
+  if (!TryMap_(new_size, &error_message)) {
+    throw std::runtime_error(BuildMmapErrorMessage(
+        file_path_, "Reserve_", new_size, error_message));
   }
   capacity_ = new_size;
 }
@@ -82,8 +113,11 @@ void MmapAux::Unmap_() {
   capacity_ = 0;
 }
 
-bool MmapAux::TryMap_(size_t capacity) {
+bool MmapAux::TryMap_(size_t capacity, std::string* error_message) {
   if (capacity < sizeof(MmapHeader)) {
+    if (error_message != nullptr) {
+      *error_message = "capacity is smaller than header size";
+    }
     return false;
   }
 
@@ -99,12 +133,20 @@ bool MmapAux::TryMap_(size_t capacity) {
   });
 
   if (file == INVALID_HANDLE_VALUE) {
+    if (error_message != nullptr) {
+      *error_message = std::system_category().message(
+          static_cast<int>(GetLastError()));
+    }
     return false;
   }
 
   LARGE_INTEGER li;
   li.QuadPart = static_cast<LONGLONG>(capacity);
   if (!SetFilePointerEx(file, li, nullptr, FILE_BEGIN) || !SetEndOfFile(file)) {
+    if (error_message != nullptr) {
+      *error_message = std::system_category().message(
+          static_cast<int>(GetLastError()));
+    }
     return false;
   }
 
@@ -118,11 +160,19 @@ bool MmapAux::TryMap_(size_t capacity) {
   });
 
   if (mapping == nullptr) {
+    if (error_message != nullptr) {
+      *error_message = std::system_category().message(
+          static_cast<int>(GetLastError()));
+    }
     return false;
   }
 
   void *mapped = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, capacity);
   if (mapped == nullptr) {
+    if (error_message != nullptr) {
+      *error_message = std::system_category().message(
+          static_cast<int>(GetLastError()));
+    }
     return false;
   }
 
@@ -138,16 +188,25 @@ bool MmapAux::TryMap_(size_t capacity) {
   });
 
   if (fd == -1) {
+    if (error_message != nullptr) {
+      *error_message = std::system_category().message(errno);
+    }
     return false;
   }
 
   if (ftruncate(fd, static_cast<off_t>(capacity)) != 0) {
+    if (error_message != nullptr) {
+      *error_message = std::system_category().message(errno);
+    }
     return false;
   }
 
   void *mapped =
       mmap(nullptr, capacity, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
   if (mapped == MAP_FAILED) {
+    if (error_message != nullptr) {
+      *error_message = std::system_category().message(errno);
+    }
     return false;
   }
 
@@ -159,7 +218,8 @@ bool MmapAux::TryMap_(size_t capacity) {
 void MmapAux::Init_() {
   MmapHeader *header = Header_();
   if (!header) {
-    return;
+    throw std::runtime_error(BuildSimpleMmapErrorMessage(
+        file_path_, "Init_", "mapped header is null"));
   }
 
   if (!IsHeaderValid_(header)) {
@@ -177,27 +237,29 @@ MmapAux::MmapHeader *MmapAux::Header_() const {
 
 void MmapAux::Resize(size_t new_size) {
   if (!FitsU32_(new_size)) {
-    return;
+    throw std::overflow_error(BuildSimpleMmapErrorMessage(
+        file_path_, "Resize", "new_size exceeds uint32_t range"));
   }
 
   EnsureCapacity_(new_size);
   MmapHeader *header = Header_();
   if (!IsHeaderValid_(header)) {
-    return;
+    throw std::runtime_error(BuildSimpleMmapErrorMessage(
+        file_path_, "Resize", "mmap header is invalid"));
   }
 
   if (new_size > PayloadCapacity_()) {
-    return;
+    throw std::runtime_error(BuildSimpleMmapErrorMessage(
+        file_path_, "Resize", "new_size exceeds payload capacity"));
   }
 
   header->size = static_cast<uint32_t>(new_size);
 }
 
-bool MmapAux::IsValid_() const { return IsHeaderValid_(Header_()); }
-
 void MmapAux::EnsureCapacity_(size_t new_size) {
   if (new_size > std::numeric_limits<size_t>::max() - sizeof(MmapHeader)) {
-    return;
+    throw std::overflow_error(BuildSimpleMmapErrorMessage(
+        file_path_, "EnsureCapacity_", "new_size overflows header growth"));
   }
 
   const size_t real_size = new_size + sizeof(MmapHeader);
@@ -210,7 +272,8 @@ void MmapAux::EnsureCapacity_(size_t new_size) {
 
 uint8_t *MmapAux::Data() const {
   if (!IsHeaderValid_(Header_())) {
-    return nullptr;
+    throw std::runtime_error(BuildSimpleMmapErrorMessage(
+        file_path_, "Data", "mmap header is invalid"));
   }
   return static_cast<uint8_t *>(handle_) + sizeof(MmapHeader);
 }
@@ -218,7 +281,8 @@ uint8_t *MmapAux::Data() const {
 size_t MmapAux::Size() const {
   MmapHeader *header = Header_();
   if (!IsHeaderValid_(header)) {
-    return 0;
+    throw std::runtime_error(BuildSimpleMmapErrorMessage(
+        file_path_, "Size", "mmap header is invalid"));
   }
   return static_cast<size_t>(header->size);
 }
@@ -226,38 +290,45 @@ size_t MmapAux::Size() const {
 void MmapAux::Clear() {
   MmapHeader *header = Header_();
   if (!IsHeaderValid_(header)) {
-    return;
+    throw std::runtime_error(BuildSimpleMmapErrorMessage(
+        file_path_, "Clear", "mmap header is invalid"));
   }
   header->size = 0;
 }
 
 void MmapAux::Push(const void *data, size_t size) {
   if (size > 0 && data == nullptr) {
-    return;
+    throw std::invalid_argument(BuildSimpleMmapErrorMessage(
+        file_path_, "Push", "data is null while size is non-zero"));
   }
 
   MmapHeader *header = Header_();
   if (!IsHeaderValid_(header)) {
-    return;
+    throw std::runtime_error(BuildSimpleMmapErrorMessage(
+        file_path_, "Push", "mmap header is invalid"));
   }
 
   const size_t cur_size = static_cast<size_t>(header->size);
   if (size > std::numeric_limits<size_t>::max() - cur_size) {
-    return;
+    throw std::overflow_error(BuildSimpleMmapErrorMessage(
+        file_path_, "Push", "payload size overflow"));
   }
 
   const size_t new_size = cur_size + size;
   if (!FitsU32_(new_size)) {
-    return;
+    throw std::overflow_error(BuildSimpleMmapErrorMessage(
+        file_path_, "Push", "new payload size exceeds uint32_t range"));
   }
 
   EnsureCapacity_(new_size);
   header = Header_();
   if (!IsHeaderValid_(header)) {
-    return;
+    throw std::runtime_error(BuildSimpleMmapErrorMessage(
+        file_path_, "Push", "mmap header is invalid after grow"));
   }
   if (new_size > PayloadCapacity_()) {
-    return;
+    throw std::runtime_error(BuildSimpleMmapErrorMessage(
+        file_path_, "Push", "new payload size exceeds payload capacity"));
   }
 
   uint8_t *dest = static_cast<uint8_t *>(handle_) + sizeof(MmapHeader);
@@ -268,7 +339,8 @@ void MmapAux::Push(const void *data, size_t size) {
 double MmapAux::GetRatio() const {
   MmapHeader *header = Header_();
   if (!IsHeaderValid_(header)) {
-    return 0.0;
+    throw std::runtime_error(BuildSimpleMmapErrorMessage(
+        file_path_, "GetRatio", "mmap header is invalid"));
   }
 
   const size_t payload_cap = PayloadCapacity_();
@@ -279,7 +351,6 @@ double MmapAux::GetRatio() const {
   return static_cast<double>(header->size) / static_cast<double>(payload_cap);
 }
 
-size_t MmapAux::Capacity_() const noexcept { return capacity_; }
 size_t MmapAux::PayloadCapacity_() const noexcept {
   return capacity_ > sizeof(MmapHeader) ? (capacity_ - sizeof(MmapHeader)) : 0;
 }
@@ -297,9 +368,17 @@ void MmapAux::Sync_() {
   }
 
 #if defined(_WIN32)
-  FlushViewOfFile(handle_, capacity_);
+  if (FlushViewOfFile(handle_, capacity_) == 0) {
+    throw std::runtime_error(BuildMmapErrorMessage(
+        file_path_, "Sync_", capacity_,
+        std::system_category().message(static_cast<int>(GetLastError()))));
+  }
 #else
-  msync(handle_, capacity_, MS_SYNC);
+  if (msync(handle_, capacity_, MS_SYNC) != 0) {
+    throw std::runtime_error(BuildMmapErrorMessage(
+        file_path_, "Sync_", capacity_,
+        std::system_category().message(errno)));
+  }
 #endif
 }
 

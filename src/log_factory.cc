@@ -4,7 +4,7 @@
 
 namespace logger {
 
-LogFactory& LogFactory::getInstance() {
+LogFactory& LogFactory::GetInstance() {
   static LogFactory instance;
   return instance;
 }
