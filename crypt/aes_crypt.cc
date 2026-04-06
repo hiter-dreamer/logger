@@ -27,6 +27,19 @@ void ValidateKeySize(const std::string& key, const size_t expected_size,
   }
 }
 
+void ValidateAesKeySize(const std::string& key) {
+  const size_t min_size = CryptoPP::AES::MIN_KEYLENGTH;
+  const size_t max_size = CryptoPP::AES::MAX_KEYLENGTH;
+  const size_t multiple = CryptoPP::AES::KEYLENGTH_MULTIPLE;
+  if (key.size() >= min_size && key.size() <= max_size &&
+      (key.size() - min_size) % multiple == 0) {
+    return;
+  }
+
+  throw std::invalid_argument("invalid AES key size, expected one of 16/24/32, actual=" +
+                              std::to_string(key.size()));
+}
+
 std::string GenerateRandomBytes(const size_t size) {
   CryptoPP::AutoSeededRandomPool random_pool;
   std::string bytes(size, '\0');
@@ -92,7 +105,7 @@ SplitNonceAndCiphertext(const std::string& binary_payload) {
 } // namespace
 
 AESCrypt::AESCrypt(std::string binary_key) : key_(std::move(binary_key)) {
-  ValidateKeySize(key_, CryptoPP::AES::DEFAULT_KEYLENGTH, "AES key");
+  ValidateAesKeySize(key_);
 }
 
 void AESCrypt::Encrypt(const void* input, const size_t input_size,

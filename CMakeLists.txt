@@ -38,16 +38,21 @@ find_package(Protobuf CONFIG REQUIRED)
 set(LOGGER_SOURCES
   compress/zstd_compress.cc
   compress/zlib_compress.cc
+  context/context.cc
   context/executor.cc
   context/threadpool.cc
   crypt/aes_crypt.cc
   crypt/crypt.cc
+  mmap/mmap_aux.cc
   src/log_msg.cc
   src/log_handle.cc
   src/log_factory.cc
   src/formatter/default_formatter.cc
   src/formatter/effective_formatter.cc
   src/sinks/console_sink.cc
+  src/sinks/effective_decoder.cc
+  src/sinks/effective_sink.cc
+  utils/file_util.cc
   utils/sys_util.cc
 )
 
@@ -55,6 +60,7 @@ add_library(logger STATIC ${LOGGER_SOURCES})
 target_include_directories(logger
   PUBLIC
     ${PROJECT_INCLUDE_DIR}
+    ${CMAKE_CURRENT_BINARY_DIR}
   PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}
@@ -96,6 +102,10 @@ configure_example_target(internal_log_demo)
 add_logger_example(executor_demo example/executor_demo.cc)
 
 add_logger_example(compress_demo example/compress_demo.cc)
+
+add_logger_example(effective_sink_demo example/effective_sink_demo.cc)
+
+add_logger_example(effective_sink_reader_demo example/effective_sink_reader_demo.cc)
 
 add_executable(openssl_demo example/openssl_demo.cc)
 target_link_libraries(openssl_demo PRIVATE OpenSSL::SSL)
