@@ -79,6 +79,8 @@ class EffectiveSink final : public LogSink {
 
   void RecordBackgroundError(const char* stage, const std::string& error_message);
 
+  void ResetFlushStateAfterFailure();
+
  private:
   Config config_;
   std::mutex mutex_;

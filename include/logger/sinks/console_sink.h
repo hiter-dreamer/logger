@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <mutex>
 
 #include "logger/sinks/sink.h"
 
@@ -20,10 +21,14 @@ class ConsoleSink : public LogSink {
 
   const char* GetColorCode(LogLevel level) const noexcept;
 
-  bool TryEnableVirtualTerminal() const noexcept;
+  bool ShouldUseColor(std::FILE* output_stream) const noexcept;
+
+  bool TryEnableVirtualTerminal(std::FILE* output_stream) const noexcept;
 
   std::unique_ptr<Formatter> formatter_;
-  mutable std::atomic<bool> color_mode_initialized_{false};
-  mutable bool color_enabled_{false};
+  mutable std::once_flag stdout_color_init_flag_;
+  mutable std::once_flag stderr_color_init_flag_;
+  mutable std::atomic<bool> stdout_color_enabled_{false};
+  mutable std::atomic<bool> stderr_color_enabled_{false};
 };
 } // namespace logger

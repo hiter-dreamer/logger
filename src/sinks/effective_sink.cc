@@ -99,7 +99,13 @@ EffectiveSink::~EffectiveSink() {
   if (trim_task_id_.has_value()) {
     EXECUTOR.CancelRepeatedTask(trim_task_id_.value());
   }
-  Flush();
+  try {
+    Flush();
+  } catch (const std::exception& ex) {
+    RecordBackgroundError("destructor_flush", ex.what());
+  } catch (...) {
+    RecordBackgroundError("destructor_flush", "unknown exception");
+  }
   WAIT_TASK_IDLE(flush_worker_tag_);
   WAIT_TASK_IDLE(trim_worker_tag_);
 }
@@ -109,6 +115,8 @@ void EffectiveSink::Log(const LogMsg& msg) {
   while (true) {
     bool should_post_flush_task = false;
     bool should_block_producer = false;
+    const uint64_t background_error_count_before_wait =
+        GetBackgroundErrorCount();
     {
       std::lock_guard<std::mutex> lock(mutex_);
       formatted_buf.clear();
@@ -159,6 +167,9 @@ void EffectiveSink::Log(const LogMsg& msg) {
       return;
     }
     WAIT_TASK_IDLE(flush_worker_tag_);
+    if (GetBackgroundErrorCount() != background_error_count_before_wait) {
+      return;
+    }
   }
 }
 
@@ -175,6 +186,8 @@ void EffectiveSink::Flush() {
   TimerCount("Flush");
   while (true) {
     bool should_post_flush_task = false;
+    const uint64_t background_error_count_before_wait =
+        GetBackgroundErrorCount();
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (!HasPendingFlushWorkLocked()) {
@@ -186,6 +199,9 @@ void EffectiveSink::Flush() {
       PostFlushTask();
     }
     WAIT_TASK_IDLE(flush_worker_tag_);
+    if (GetBackgroundErrorCount() != background_error_count_before_wait) {
+      throw std::runtime_error(GetLastBackgroundError());
+    }
   }
 }
 
@@ -222,12 +238,17 @@ bool EffectiveSink::ShouldBlockProducerLocked(size_t next_write_bytes) const {
 }
 
 bool EffectiveSink::HasPendingFlushWorkLocked() const {
-  return flush_state_ != FlushState::kIdle || !active_cache_->Empty();
+  return flush_state_ != FlushState::kIdle || !active_cache_->Empty() ||
+         !flush_cache_->Empty();
 }
 
 bool EffectiveSink::TryStartFlushLocked(bool force_flush) {
   if (flush_state_ != FlushState::kIdle) {
     return false;
+  }
+  if (!flush_cache_->Empty()) {
+    flush_state_ = FlushState::kScheduled;
+    return true;
   }
   if (active_cache_->Empty()) {
     return false;
@@ -268,8 +289,10 @@ void EffectiveSink::PostFlushTask() {
     try {
       FlushSlaveCacheToFile();
     } catch (const std::exception& ex) {
+      ResetFlushStateAfterFailure();
       RecordBackgroundError("flush", ex.what());
     } catch (...) {
+      ResetFlushStateAfterFailure();
       RecordBackgroundError("flush", "unknown exception");
     }
   });
@@ -344,6 +367,11 @@ void EffectiveSink::RecordBackgroundError(const char* stage,
   background_error_count_.fetch_add(1);
   std::fprintf(stderr, "%s\n", full_error_message.c_str());
   std::fflush(stderr);
+}
+
+void EffectiveSink::ResetFlushStateAfterFailure() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  flush_state_ = FlushState::kIdle;
 }
 
 } // namespace logger

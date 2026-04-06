@@ -16,7 +16,6 @@ namespace logger {
 
 namespace {
 
-constexpr size_t kMaxChunkPayloadBytes = 8 * 1024 * 1024;
 constexpr size_t kGcmNonceBytes = 12;
 constexpr size_t kGcmTagBytes = 16;
 constexpr size_t kMinGcmBase64PayloadBytes = 40;
@@ -66,11 +65,6 @@ void ValidateChunkPayloadSize(uint64_t chunk_size,
   if (chunk_size > remaining_file_bytes) {
     throw std::runtime_error(
         BuildDecodeErrorMessage("chunk_payload_exceeds_remaining_file",
-                                file_path, offset));
-  }
-  if (chunk_size > kMaxChunkPayloadBytes) {
-    throw std::runtime_error(
-        BuildDecodeErrorMessage("chunk_payload_exceeds_decoder_limit",
                                 file_path, offset));
   }
 }
