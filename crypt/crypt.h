@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <stdexcept>
 #include <string>
 
 namespace logger {
@@ -29,6 +30,17 @@ class Crypt {
 
   virtual void Encrypt(const void* input, size_t input_size,
                        std::string& output) = 0;
+
+  virtual void EncryptAppend(const void* input, size_t input_size,
+                             std::string* output) {
+    if (output == nullptr) {
+      throw std::invalid_argument("Crypt::EncryptAppend output is null");
+    }
+    std::string encrypted_output;
+    Encrypt(input, input_size, encrypted_output);
+    output->append(encrypted_output.data(), encrypted_output.size());
+  }
+
   virtual std::string Decrypt(const void* data, size_t size) = 0;
 };
 } // namespace crypt

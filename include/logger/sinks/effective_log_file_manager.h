@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 
@@ -47,6 +48,8 @@ class EffectiveLogFileManager {
 
   std::string ExtractDateStamp(const std::filesystem::path& file_path) const;
 
+  void OpenActiveLogStreamLocked(const std::filesystem::path& file_path);
+
  private:
   std::filesystem::path root_dir_;
   std::string business_name_;
@@ -55,6 +58,7 @@ class EffectiveLogFileManager {
   std::mutex mutex_;
   std::filesystem::path active_log_file_path_;
   std::string active_date_stamp_;
+  std::ofstream active_log_stream_;
   std::atomic<size_t> tracked_file_size_{0};
 };
 

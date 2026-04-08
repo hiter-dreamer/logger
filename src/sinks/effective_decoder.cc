@@ -18,7 +18,7 @@ namespace {
 
 constexpr size_t kGcmNonceBytes = 12;
 constexpr size_t kGcmTagBytes = 16;
-constexpr size_t kMinGcmBase64PayloadBytes = 40;
+constexpr size_t kMinGcmBinaryPayloadBytes = kGcmNonceBytes + kGcmTagBytes;
 
 std::string BuildDecodeErrorMessage(const char* stage,
                                     const std::filesystem::path& file_path,
@@ -79,9 +79,29 @@ void ValidateItemHeader(const EffectiveItemHeader& header,
     throw std::runtime_error(
         BuildDecodeErrorMessage("invalid_item_version", file_path, offset));
   }
-  if (header.size < kMinGcmBase64PayloadBytes) {
+  if (header.size < kMinGcmBinaryPayloadBytes) {
     throw std::runtime_error(BuildDecodeErrorMessage(
         "item_payload_too_small_for_gcm", file_path, offset));
+  }
+}
+
+std::string DecompressItemPayloadWithBoundaryRecovery(
+    compress::ZstdCompress* compressor, std::string_view compressed_data,
+    const std::filesystem::path& file_path, size_t offset) {
+  if (compressor == nullptr) {
+    throw std::invalid_argument(
+        "DecompressItemPayloadWithBoundaryRecovery compressor is null");
+  }
+  try {
+    return compressor->Decompress(compressed_data.data(), compressed_data.size());
+  } catch (const std::exception&) {
+    compressor->ResetDecompressStream();
+    try {
+      return compressor->Decompress(compressed_data.data(), compressed_data.size());
+    } catch (const std::exception&) {
+      throw std::runtime_error(BuildDecodeErrorMessage("decompress_item_payload",
+                                                       file_path, offset));
+    }
   }
 }
 
@@ -164,22 +184,17 @@ DecodeEffectiveLogFile(const std::filesystem::path& file_path,
             file_offset - chunk_payload.size() + chunk_offset));
       }
 
-      std::string serialized_message;
-      try {
-        serialized_message =
-            compressor.Decompress(compressed_data.data(), compressed_data.size());
-      } catch (const std::exception&) {
-        throw std::runtime_error(BuildDecodeErrorMessage(
-            "decompress_item_payload", file_path,
-            file_offset - chunk_payload.size() + chunk_offset));
-      }
+      const size_t item_offset =
+          file_offset - chunk_payload.size() + chunk_offset;
+      const std::string serialized_message =
+          DecompressItemPayloadWithBoundaryRecovery(&compressor, compressed_data,
+                                                    file_path, item_offset);
 
       EffectiveMsg parsed_message;
       if (!parsed_message.ParseFromArray(serialized_message.data(),
                                          static_cast<int>(serialized_message.size()))) {
         throw std::runtime_error(BuildDecodeErrorMessage(
-            "parse_effective_msg", file_path,
-            file_offset - chunk_payload.size() + chunk_offset));
+            "parse_effective_msg", file_path, item_offset));
       }
       decoded_chunk.items.push_back(std::move(parsed_message));
       chunk_offset += item_header.size;

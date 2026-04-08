@@ -8,7 +8,6 @@
 namespace {
 
 constexpr size_t kDecompressBufferSize = 4096;
-
 std::string BuildZstdErrorMessage(const char* operation, size_t code) {
   std::ostringstream stream;
   stream << operation << " failed with zstd code=" << code
@@ -27,9 +26,12 @@ void ValidateZstdResult(const char* operation, size_t result) {
 namespace logger {
 namespace compress {
 
-ZstdCompress::ZstdCompress()
+ZstdCompress::ZstdCompress() : ZstdCompress(1) {}
+
+ZstdCompress::ZstdCompress(int compression_level)
     : cctx_(ZSTD_createCCtx()),
       dctx_(ZSTD_createDCtx()),
+      compression_level_(compression_level),
       compress_stream_finished_(false) {
   if (cctx_ == nullptr) {
     throw std::runtime_error("ZSTD_createCCtx returned null");
@@ -40,7 +42,8 @@ ZstdCompress::ZstdCompress()
 
   ValidateZstdResult("ZSTD_CCtx_setParameter",
                      ZSTD_CCtx_setParameter(cctx_.get(),
-                                            ZSTD_c_compressionLevel, 5));
+                                            ZSTD_c_compressionLevel,
+                                            compression_level_));
 }
 
 void ZstdCompress::ResetCompressStream() {
@@ -52,7 +55,8 @@ void ZstdCompress::ResetCompressStream() {
                      ZSTD_CCtx_reset(cctx_.get(), ZSTD_reset_session_only));
   ValidateZstdResult("ZSTD_CCtx_setParameter",
                      ZSTD_CCtx_setParameter(cctx_.get(),
-                                            ZSTD_c_compressionLevel, 5));
+                                            ZSTD_c_compressionLevel,
+                                            compression_level_));
   compress_stream_finished_ = false;
 }
 

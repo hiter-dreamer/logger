@@ -28,6 +28,7 @@ struct ZstdDCtxDeleter {
 class ZstdCompress final : public Compression {
  public:
   ZstdCompress();
+  explicit ZstdCompress(int compression_level);
   ~ZstdCompress() override = default;
 
   size_t Compress(const void* input, size_t input_size, void* output,
@@ -49,6 +50,7 @@ class ZstdCompress final : public Compression {
  private:
   std::unique_ptr<ZSTD_CCtx, ZstdCCtxDeleter> cctx_;
   std::unique_ptr<ZSTD_DCtx, ZstdDCtxDeleter> dctx_;
+  int compression_level_;
   bool compress_stream_finished_;
 };
 } // namespace compress

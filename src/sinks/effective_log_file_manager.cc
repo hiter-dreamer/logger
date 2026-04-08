@@ -65,28 +65,29 @@ void EffectiveLogFileManager::AppendChunk(const EffectiveChunkHeader& chunk_head
   }
 
   const size_t append_bytes = sizeof(chunk_header) + chunk_header.size;
-  const std::filesystem::path file_path = ResolveWritablePath(append_bytes);
   std::lock_guard<std::mutex> lock(mutex_);
-  std::ofstream output_stream(file_path, std::ios::binary | std::ios::app);
-  if (!output_stream.is_open()) {
-    throw std::runtime_error(BuildFileWriteErrorMessage(
-        "open", file_path, chunk_header.size, chunk_header.pub_key_size));
-  }
+  const std::filesystem::path file_path = ResolveWritablePath(append_bytes);
+  OpenActiveLogStreamLocked(file_path);
 
-  output_stream.write(reinterpret_cast<const char*>(&chunk_header),
-                      sizeof(chunk_header));
-  if (!output_stream.good()) {
+  active_log_stream_.write(reinterpret_cast<const char*>(&chunk_header),
+                           sizeof(chunk_header));
+  if (!active_log_stream_.good()) {
     throw std::runtime_error(BuildFileWriteErrorMessage(
         "write_chunk_header", file_path, chunk_header.size,
         chunk_header.pub_key_size));
   }
 
-  output_stream.write(reinterpret_cast<const char*>(chunk_data),
-                      static_cast<std::streamsize>(chunk_header.size));
-  if (!output_stream.good()) {
+  active_log_stream_.write(reinterpret_cast<const char*>(chunk_data),
+                           static_cast<std::streamsize>(chunk_header.size));
+  if (!active_log_stream_.good()) {
     throw std::runtime_error(BuildFileWriteErrorMessage(
         "write_chunk_payload", file_path, chunk_header.size,
         chunk_header.pub_key_size));
+  }
+  active_log_stream_.flush();
+  if (!active_log_stream_.good()) {
+    throw std::runtime_error(BuildFileWriteErrorMessage(
+        "flush", file_path, chunk_header.size, chunk_header.pub_key_size));
   }
 
   tracked_file_size_.fetch_add(append_bytes);
@@ -138,7 +139,6 @@ void EffectiveLogFileManager::TrimLogFiles() {
 
 std::filesystem::path EffectiveLogFileManager::ResolveWritablePath(
     size_t append_bytes) {
-  std::lock_guard<std::mutex> lock(mutex_);
   const std::string current_date_stamp = BuildCurrentDateStamp();
   if (active_log_file_path_.empty()) {
     active_date_stamp_ = current_date_stamp;
@@ -154,16 +154,32 @@ std::filesystem::path EffectiveLogFileManager::ResolveWritablePath(
     return active_log_file_path_;
   }
 
-  const size_t file_size = fs::GetFileSize(active_log_file_path_);
   const size_t max_single_bytes = space_cast<bytes>(max_single_file_size_).count();
   if (append_bytes <= max_single_bytes &&
-      file_size <= max_single_bytes - append_bytes) {
+      fs::GetFileSize(active_log_file_path_) <= max_single_bytes - append_bytes) {
     return active_log_file_path_;
   }
 
   active_log_file_path_ =
       BuildNextLogFilePathForDate(current_date_stamp, append_bytes);
   return active_log_file_path_;
+}
+
+void EffectiveLogFileManager::OpenActiveLogStreamLocked(
+    const std::filesystem::path& file_path) {
+  if (active_log_stream_.is_open() && active_log_file_path_ == file_path) {
+    return;
+  }
+
+  if (active_log_stream_.is_open()) {
+    active_log_stream_.close();
+  }
+  active_log_stream_.clear();
+  active_log_stream_.open(file_path, std::ios::binary | std::ios::app);
+  if (!active_log_stream_.is_open()) {
+    throw std::runtime_error(BuildFileWriteErrorMessage(
+        "open", file_path, 0, 0));
+  }
 }
 
 std::filesystem::path EffectiveLogFileManager::BuildNextLogFilePathForDate(

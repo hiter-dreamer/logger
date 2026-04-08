@@ -9,6 +9,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(PROJECT_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include)
 set(PROJECT_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src)
 set(EXAMPLE_OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/example)
+set(BENCHMARK_OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/benchmark)
 
 set(PROTO_FILES
   ${CMAKE_CURRENT_SOURCE_DIR}/proto/effective_msg.proto
@@ -28,7 +29,24 @@ function(add_logger_example target_name source_file)
   configure_example_target(${target_name})
 endfunction()
 
+function(add_logger_benchmark target_name source_file)
+  add_executable(${target_name} ${source_file})
+  target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(${target_name}
+    PRIVATE
+      benchmark::benchmark
+      logger
+      spdlog::spdlog
+  )
+  set_target_properties(${target_name}
+    PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY ${BENCHMARK_OUTPUT_DIR}
+  )
+endfunction()
+
+find_package(benchmark CONFIG REQUIRED)
 find_package(fmt CONFIG REQUIRED)
+find_package(spdlog CONFIG REQUIRED)
 find_package(ZLIB REQUIRED)
 find_package(zstd CONFIG REQUIRED)
 find_package(OpenSSL REQUIRED)
@@ -91,6 +109,10 @@ target_include_directories(logger_proto PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
 
 add_logger_example(logger_demo example/main.cc)
 
+add_logger_example(console_sink_demo example/console_sink_demo.cc)
+
+add_logger_example(formatter_demo example/formatter_demo.cc)
+
 add_executable(fmt_demo example/fmt_try.cpp)
 target_link_libraries(fmt_demo PRIVATE fmt::fmt)
 configure_example_target(fmt_demo)
@@ -127,3 +149,5 @@ add_executable(protobuf_demo example/protobuf_demo.cc)
 target_include_directories(protobuf_demo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(protobuf_demo PRIVATE logger_proto)
 configure_example_target(protobuf_demo)
+
+add_logger_benchmark(logger_benchmark_round1 benchmark/logger_benchmark_round1.cc)

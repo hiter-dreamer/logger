@@ -1,0 +1,154 @@
+2026-04-09 性能优化总结
+
+目标
+- 在不改变现有额外语义的前提下提升仓库内 effective logger 的吞吐。
+- 保留的语义包括：容量预估、生产者背压阻塞等待、按序写回、现有 flush 触发逻辑、reader 可读性。
+
+一、benchmark 口径对齐
+涉及文件
+- CMakeLists.txt
+- CMakePresets.json
+- vcpkg.json
+- benchmark/logger_benchmark_round1.cc
+
+改动
+- 新增 `logger_benchmark_round1` benchmark target，并接入 `benchmark` 与 `spdlog` 依赖。
+- 增加 release preset，便于固定用 release 口径构建。
+- benchmark 改成端到端吞吐口径：
+  - 固定每个 case 的 logical bytes。
+  - 计时覆盖前台打日志到 drain/flush 完成。
+  - 同时跑 Effective Logger 与 spdlog async。
+  - case 覆盖 64/128/256/512/1024/2048/4096，线程数覆盖 1T/4T。
+
+改善原因
+- 之前不同 benchmark 容易把“前台 enqueue 速度”和“最终落盘完成速度”混在一起，结果会和 tutorial 的数据口径不一致。
+- 统一成端到端口径后，和 tutorial / spdlog 的比较才有可比性。
+
+二、sink 主流水线优化
+涉及文件
+- include/logger/sinks/effective_sink.h
+- src/sinks/effective_sink.cc
+
+改动
+- 从单前处理路径改成“前台入队 -> 多 process worker 压缩/加密 -> 单 write worker 按 batch 顺序写回 -> flush worker 落盘”。
+- 增加 `PendingMessage`、`ProcessBatch`、`ProcessedBatch`、`ProcessedMessage`，把处理和写回都改成 batch 化。
+- 增加 `pending_messages_`、`ready_batches_`、`next_batch_id_`、`next_write_batch_id_`，保证并行处理但最终按序写回。
+- 保留并强化 inflight 容量预估与背压逻辑，新增 `reserved_pipeline_bytes_`、`max_pending_messages` 等控制项。
+- `ProcessPendingMessage()` 内使用线程局部的 formatter buffer、compressor、cryptor，避免每条日志重复建对象。
+- `WriteProcessedMessagesToActiveCacheLocked()` 改成先 `Resize()` 再连续 `memcpy()`，不再逐条 `Push()`。
+- 预先缓存 `shared_secret_`，避免热路径重复做密钥协商。
+
+改善原因
+- 之前前处理和写回串得太紧，小包时 CPU 很容易被固定成本吃掉，多线程也难以放大吞吐。
+- 多 worker 把压缩和加密并行化后，中大包提升最明显。
+- batch 化后，锁进入次数、状态切换次数、cache 写入次数都下降。
+- 连续写回 `active_cache_` 后，减少了逐条 header/payload push 带来的函数调用和边界检查成本。
+- 这些优化没有去掉背压和容量预估，所以语义仍然和仓库原先设计一致。
+
+三、formatter 热路径优化
+涉及文件
+- src/formatter/effective_formatter.cc
+
+改动
+- 去掉 protobuf message 对象构造与通用序列化路径，改成手工写 protobuf wire format。
+- 增加 level 预编码前缀，避免每条日志重复编码 level 字段。
+- 增加线程局部的 pid/tid 编码前缀缓存。
+- 把“只缓存上一个 callsite”升级成“小型 thread-local callsite cache”，当前是 8 项。
+- 增加更稳定的 thread-local reserve 策略，避免小包在容量边界附近反复扩容。
+- 先精确计算编码后的最终长度，再 `resize()` 一次，随后直接写入 buffer，减少反复 `append()/push_back()`。
+
+改善原因
+- formatter 是小包场景最典型的固定成本来源。
+- 手工 wire encode 直接绕开 protobuf 对象分配、字段设置和序列化调度，固定成本明显更低。
+- level / pid / tid / callsite 这些字段高度重复，缓存后可以把很多重复编码工作直接消掉。
+- “一次算准长度 + 一次写满”比边写边扩容更稳定，对 64B/128B 这类 case 帮助最大。
+
+四、压缩与加密路径优化
+涉及文件
+- compress/zstd_compress.h
+- compress/zstd_compress.cc
+- crypt/crypt.h
+- crypt/aes_crypt.h
+- crypt/aes_crypt.cc
+
+改动
+- `ZstdCompress` 支持显式压缩级别，当前 sink worker 使用 level 1。
+- `Crypt` 新增 `EncryptAppend()` 接口。
+- `AESCrypt` 新增 `EncryptAppend()`，把 `nonce || ciphertext || tag` 直接 append 到目标 buffer。
+- `AESCrypt` 复用 `AutoSeededRandomPool`、`GCM<AES>::Encryption`、`GCM<AES>::Decryption` 成员对象。
+- `ProcessedBatch` 持有整批连续的 `encrypted_payload_buffer`，单条消息只记录 offset/size，不再单独持有一份 `std::string`。
+
+改善原因
+- 压缩级别从较重的默认值降到 level 1，本质是用更低压缩率换更低 CPU 成本，更适合当前 benchmark 的吞吐目标。
+- 之前每条消息在 Encrypt 前后会产生多段短字符串和中间对象，小包时这些搬运成本很显著。
+- 现在加密结果直接写进批量 buffer，少了“单条密文 string 构造 -> 拷贝 -> 再写回”的路径。
+- 复用 Crypto++ 上下文后，减少了每条日志的对象初始化固定成本。
+
+五、文件写入路径优化
+涉及文件
+- include/logger/sinks/effective_log_file_manager.h
+- src/sinks/effective_log_file_manager.cc
+
+改动
+- `EffectiveLogFileManager` 改成常驻 `std::ofstream active_log_stream_`。
+- 只有目标文件变化时才重新 open，正常追加时直接复用已打开句柄。
+
+改善原因
+- 避免每个 chunk 都反复 open/close 文件。
+- 这对中大包吞吐和整体抖动都有帮助，尤其是 chunk 比较密集时。
+
+说明
+- 当前仍然保留每个 chunk 写完后 `flush()` 的逻辑，这一项没有动，因为它会改变持久化时机语义。
+- 这也意味着它仍然是小包尤其 64B/4T 场景下的重要瓶颈之一。
+
+六、reader 兼容性修复
+涉及文件
+- src/sinks/effective_decoder.cc
+
+改动
+- 解码侧把最小 GCM 载荷判断改成二进制 payload 口径：`nonce + tag`。
+- 解压失败时先 `ResetDecompressStream()` 再重试一次，补上混合 zstd stream 边界下的恢复能力。
+
+改善原因
+- 加密输出已经改成二进制 `nonce || ciphertext || tag`，reader 必须同步适配。
+- 批处理和 chunk 边界调整后，reader 需要更稳健地处理 zstd stream 边界。
+
+七、今天结束时的 benchmark 结论
+建议命令
+- `taskset -c 0-3 ./build-release/benchmark/logger_benchmark_round1 --benchmark_filter='BM_EffectiveLogger/(64|128|1024|4096)/.*/threads:(1|4)$'`
+
+最近几轮观察值
+- 64B/1T: 约 1.15M msg/s
+- 64B/4T: 约 0.83M 到 0.92M msg/s，抖动仍然较明显
+- 128B/1T: 约 1.07M msg/s
+- 128B/4T: 约 1.09M msg/s
+- 1024B/1T: 约 0.96M msg/s
+- 1024B/4T: 约 0.79M 到 0.96M msg/s
+- 4096B/1T: 约 0.53M msg/s
+- 4096B/4T: 约 0.44M 到 0.49M msg/s
+
+结论
+- 中包和大包的改善已经比较明确。
+- 小包单线程也有明显提升。
+- 64B/4T 仍然不够稳定，剩余瓶颈大概率来自：
+  - 每 chunk `flush()` 带来的持久化成本。
+  - `WriteProcessedBatch()` 的锁竞争与协调成本。
+  - AES-GCM 的每条消息固定成本。
+
+八、当前明确保留、没有动的语义
+- 没有去掉容量预估。
+- 没有去掉背压阻塞等待。
+- 没有改成无序写回。
+- 没有取消每 chunk flush。
+- 没有为了 benchmark 好看而把 reader 兼容性丢掉。
+
+九、下次对话可直接延续的方向
+- 先盯 64B/4T，拆开看 lock contention、flush 等待、AES-GCM 固定成本哪个占比最高。
+- 如果语义允许变化，优先评估把“每 chunk flush”改成“更稀疏的 flush 策略”。
+- 如果语义不允许变化，优先继续抠：
+  - `WriteProcessedBatch()` 的锁范围。
+  - 小包场景下的协调/队列开销。
+  - AES-GCM 固定成本与 nonce 生成路径。
+
+下次如果要快速接续，直接先读取这个文件即可：
+- `performance_summary_2026-04-09.txt`
