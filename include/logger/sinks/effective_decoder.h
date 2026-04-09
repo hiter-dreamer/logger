@@ -10,12 +10,12 @@
 namespace logger {
 
 struct DecodedEffectiveChunk {
-  EffectiveChunkHeader header;
+  ActiveChunkHeader header;
   std::vector<EffectiveMsg> items;
 };
 
 std::vector<DecodedEffectiveChunk>
-DecodeEffectiveLogFile(const std::filesystem::path& file_path,
-                       const std::string& receiver_private_key);
+DecodeEffectiveArchiveFile(const std::filesystem::path& file_path,
+                           const std::string& receiver_private_key);
 
 } // namespace logger

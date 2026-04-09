@@ -11,14 +11,23 @@
 
 int main() {
   const std::filesystem::path log_dir = "effective_sink_demo_logs";
-  const std::filesystem::path log_file =
-      log_dir / "effective_demo_latest.log";
   const std::filesystem::path key_file =
       log_dir / "receiver_private_key.hex";
   const std::filesystem::path expected_file =
       log_dir / "expected_messages.txt";
-  if (!std::filesystem::exists(log_file)) {
-    std::cerr << "effective_sink_reader_demo failed: log file not found"
+  std::filesystem::path archive_file;
+  const std::filesystem::path business_dir = log_dir / "logs" / "effective_demo";
+  if (std::filesystem::exists(business_dir)) {
+    for (const auto& entry :
+         std::filesystem::recursive_directory_iterator(business_dir)) {
+      if (entry.is_regular_file() && entry.path().extension() == ".archive") {
+        archive_file = entry.path();
+        break;
+      }
+    }
+  }
+  if (archive_file.empty()) {
+    std::cerr << "effective_sink_reader_demo failed: archive file not found"
               << std::endl;
     return 1;
   }
@@ -43,8 +52,8 @@ int main() {
     expected_messages.push_back(line);
   }
   const std::vector<logger::DecodedEffectiveChunk> chunks =
-      logger::DecodeEffectiveLogFile(
-          log_file, logger::crypt::HexKeyToBinary(receiver_private_key_hex));
+      logger::DecodeEffectiveArchiveFile(
+          archive_file, logger::crypt::HexKeyToBinary(receiver_private_key_hex));
 
   std::vector<EffectiveMsg> decoded_items;
   for (const auto& chunk : chunks) {

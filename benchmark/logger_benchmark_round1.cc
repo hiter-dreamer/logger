@@ -19,6 +19,7 @@
 #include "crypt/crypt.h"
 #include "logger/log_common.h"
 #include "logger/log_handle.h"
+#include "logger/sinks/effective_log_file_manager.h"
 #include "logger/sinks/effective_sink.h"
 
 namespace {
@@ -262,6 +263,52 @@ void DrainEffectiveLogger(const EffectiveBenchmarkContext& context) {
   context.sink->Flush();
 }
 
+void SetEffectiveWritePathCounters(
+    benchmark::State& state, const logger::EffectiveWritePathStats& stats) {
+  const double append_chunk_count = static_cast<double>(stats.append_chunk_count);
+  const double flush_count = static_cast<double>(stats.flush_count);
+  const double append_total_ns =
+      static_cast<double>(stats.append_chunk_total_ns);
+  const double append_ns_per_chunk =
+      append_chunk_count == 0.0 ? 0.0 : append_total_ns / append_chunk_count;
+  const double flush_ns_per_flush =
+      flush_count == 0.0 ? 0.0
+                         : static_cast<double>(stats.flush_ns) / flush_count;
+  const double flush_per_chunk =
+      append_chunk_count == 0.0 ? 0.0 : flush_count / append_chunk_count;
+  const double resolve_pct =
+      append_total_ns == 0.0
+          ? 0.0
+          : static_cast<double>(stats.resolve_path_ns) * 100.0 / append_total_ns;
+  const double open_pct =
+      append_total_ns == 0.0
+          ? 0.0
+          : static_cast<double>(stats.open_stream_ns) * 100.0 / append_total_ns;
+  const double write_header_pct =
+      append_total_ns == 0.0
+          ? 0.0
+          : static_cast<double>(stats.write_header_ns) * 100.0 / append_total_ns;
+  const double write_payload_pct =
+      append_total_ns == 0.0
+          ? 0.0
+          : static_cast<double>(stats.write_payload_ns) * 100.0 / append_total_ns;
+  const double flush_pct =
+      append_total_ns == 0.0
+          ? 0.0
+          : static_cast<double>(stats.flush_ns) * 100.0 / append_total_ns;
+
+  state.counters["append_chunk_count"] = append_chunk_count;
+  state.counters["flush_count"] = flush_count;
+  state.counters["append_ns_per_chunk"] = append_ns_per_chunk;
+  state.counters["flush_ns_per_flush"] = flush_ns_per_flush;
+  state.counters["flush_per_chunk"] = flush_per_chunk;
+  state.counters["resolve_pct"] = resolve_pct;
+  state.counters["open_pct"] = open_pct;
+  state.counters["write_header_pct"] = write_header_pct;
+  state.counters["write_payload_pct"] = write_payload_pct;
+  state.counters["flush_pct"] = flush_pct;
+}
+
 std::shared_ptr<SpdlogBenchmarkContext> CreateSpdlogContext(
     const benchmark::State& state,
     const std::string& case_key) {
@@ -343,13 +390,41 @@ void RunBenchmark(benchmark::State& state,
 }
 
 void BM_EffectiveLogger(benchmark::State& state) {
-  RunBenchmark<EffectiveBenchmarkContext>(
-      state, "effective_logger",
-      [&state]() {
-        return CreateEffectiveContext(state,
-                                      MakeCaseKey(state, "effective_logger"));
-      },
-      CleanupEffectiveContext, LogWithEffectiveLogger, DrainEffectiveLogger);
+  const std::string case_key = MakeCaseKey(state, "effective_logger");
+  const std::size_t messages_per_thread = CalculateMessagesPerThread(state);
+  const std::shared_ptr<EffectiveBenchmarkContext> context =
+      AcquireContext<EffectiveBenchmarkContext>(
+          case_key, state.thread_index(), state.threads(),
+          [&state]() {
+            return CreateEffectiveContext(state,
+                                          MakeCaseKey(state, "effective_logger"));
+          });
+
+  for (auto _ : state) {
+    WaitForBarrier<EffectiveBenchmarkContext>(state.threads());
+    const auto start = std::chrono::steady_clock::now();
+    for (std::size_t iteration = 0; iteration < messages_per_thread;
+         ++iteration) {
+      LogWithEffectiveLogger(*context);
+    }
+    WaitForBarrier<EffectiveBenchmarkContext>(state.threads());
+    if (state.thread_index() == 0) {
+      DrainEffectiveLogger(*context);
+    }
+    WaitForBarrier<EffectiveBenchmarkContext>(state.threads());
+    const auto end = std::chrono::steady_clock::now();
+    const std::chrono::duration<double> elapsed = end - start;
+    state.SetIterationTime(elapsed.count());
+  }
+
+  if (state.thread_index() == 0) {
+    SetEffectiveWritePathCounters(state, context->sink->GetWritePathStats());
+  }
+  ReleaseContext<EffectiveBenchmarkContext>(case_key, state.threads(),
+                                            CleanupEffectiveContext);
+  state.SetItemsProcessed(static_cast<int64_t>(messages_per_thread));
+  state.SetBytesProcessed(static_cast<int64_t>(messages_per_thread) *
+                          static_cast<int64_t>(state.range(0)));
 }
 
 void BM_SpdlogAsync(benchmark::State& state) {

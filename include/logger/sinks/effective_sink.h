@@ -21,6 +21,8 @@
 
 namespace logger {
 
+struct EffectiveWritePathStats;
+
 class EffectiveLogFileManager;
 
 class EffectiveSink final : public LogSink {
@@ -56,22 +58,19 @@ class EffectiveSink final : public LogSink {
 
   std::string GetLastDropReason() const;
 
+  EffectiveWritePathStats GetWritePathStats() const;
+
  private:
   struct PendingMessage {
     LogMsg msg;
     size_t reserved_bytes;
   };
 
-  struct ProcessedMessage {
-    size_t payload_offset;
-    uint32_t payload_size;
-    size_t reserved_bytes;
-    size_t write_bytes;
-  };
-
   struct ProcessedBatch {
     std::string payload_buffer;
-    std::vector<ProcessedMessage> messages;
+    uint32_t record_count;
+    size_t released_message_count;
+    size_t released_reserved_bytes;
   };
 
   struct ProcessBatch {
@@ -113,7 +112,8 @@ class EffectiveSink final : public LogSink {
 
   bool WouldExceedInFlightCapacityLocked(size_t reserved_bytes) const;
 
-  void ReleaseReservedCapacityLocked(size_t reserved_bytes);
+  void ReleaseReservedCapacityLocked(size_t released_message_count,
+                                     size_t released_reserved_bytes);
 
   size_t GetActiveCacheLimitBytes() const;
 
@@ -121,11 +121,9 @@ class EffectiveSink final : public LogSink {
 
   size_t GetMaxChunkPayloadBytes() const;
 
-  size_t GetItemRecordSize(size_t payload_size) const;
+  size_t GetRecordStorageSize(size_t payload_size) const;
 
   size_t EstimateReservedBytes(const LogMsg& msg) const;
-
-  void WriteItemToActiveCacheLocked(const void* data, uint32_t size);
 
   std::optional<ProcessBatch> TakePendingBatchLocked();
 
@@ -148,10 +146,6 @@ class EffectiveSink final : public LogSink {
   void WriteReadyBatches();
 
   void WriteProcessedBatch(const ProcessedBatch& processed_batch);
-
-  void WriteProcessedMessagesToActiveCacheLocked(
-      const ProcessedBatch& processed_batch, size_t begin_index,
-      size_t end_index);
 
   void PostFlushTask();
 

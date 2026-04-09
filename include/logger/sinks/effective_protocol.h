@@ -14,8 +14,26 @@ enum class EffectiveEncryptionAlgorithm : uint16_t {
   kAesGcm = 1,
 };
 
-struct EffectiveChunkHeader {
+struct ActiveChunkHeader {
   static constexpr uint64_t kMagic = 0xdeadbeefdada1100;
+  static constexpr uint16_t kVersion = 2;
+  uint64_t magic;
+  uint16_t version;
+  uint16_t compression_algorithm;
+  uint32_t record_count;
+  uint64_t payload_size;
+
+  ActiveChunkHeader()
+      : magic(kMagic),
+        version(kVersion),
+        compression_algorithm(
+            static_cast<uint16_t>(EffectiveCompressionAlgorithm::kNone)),
+        record_count(0),
+        payload_size(0) {}
+};
+
+struct ArchiveFileHeader {
+  static constexpr uint64_t kMagic = 0xdeadbeefdada2200;
   static constexpr uint16_t kVersion = 1;
   uint64_t magic;
   uint16_t version;
@@ -24,32 +42,22 @@ struct EffectiveChunkHeader {
   uint16_t reserved;
   uint16_t pub_key_size;
   uint16_t reserved2;
-  uint64_t size;
+  uint64_t original_size;
+  uint64_t payload_size;
   char pub_key[128];
 
-  EffectiveChunkHeader()
+  ArchiveFileHeader()
       : magic(kMagic),
         version(kVersion),
         compression_algorithm(
-            static_cast<uint16_t>(EffectiveCompressionAlgorithm::kNone)),
+            static_cast<uint16_t>(EffectiveCompressionAlgorithm::kZstd)),
         encryption_algorithm(
-            static_cast<uint16_t>(EffectiveEncryptionAlgorithm::kNone)),
+            static_cast<uint16_t>(EffectiveEncryptionAlgorithm::kAesGcm)),
         reserved(0),
         pub_key_size(0),
         reserved2(0),
-        size(0) {}
-};
-
-struct EffectiveItemHeader {
-  static constexpr uint32_t kMagic = 0xbe5fba11;
-  static constexpr uint16_t kVersion = 1;
-  uint32_t magic;
-  uint16_t version;
-  uint16_t reserved;
-  uint32_t size;
-
-  EffectiveItemHeader()
-      : magic(kMagic), version(kVersion), reserved(0), size(0) {}
+        original_size(0),
+        payload_size(0) {}
 };
 
 } // namespace logger
