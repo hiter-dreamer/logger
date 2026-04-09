@@ -150,5 +150,113 @@
   - 小包场景下的协调/队列开销。
   - AES-GCM 固定成本与 nonce 生成路径。
 
+十、关于 4T 为什么没有普遍比 1T 快
+- 当前 benchmark 的总逻辑工作量是固定的，每个 case 都是固定 `64 MiB` logical bytes，不是 4T 比 1T 多做 4 倍工作。
+- 只有当“可并行部分的收益”大于“额外同步与串行尾部成本”时，4T 才会比 1T 快。
+- 当前 EffectiveSink 里：
+  - process worker 最多 4 个。
+  - 但 write worker 仍是单线程。
+  - flush worker 仍是单线程。
+  - 文件追加仍走单文件句柄。
+  - 每个 chunk 写完仍会 `flush()`。
+- 所以链路更接近“多线程前处理 + 单线程写回/flush”，4T 不会天然全面压过 1T。
+- 对 spdlog async，这轮 benchmark 里也是单 async worker，所以 4T 也不是天然更快。
+- 一句话总结：4T 不普遍更快，不是线程没起作用，而是当前端到端链路里串行写回和 flush 仍然占了明显比例。
+
+十一、关于多 shard 并行落盘的讨论
+- 设想中的多 shard，不是简单“4 个前台线程各写一个文件”。
+- 更准确地说，是把当前单条共享落盘通道改成多条独立 shard 通道，每个 shard 各自做格式化、压缩、加密、写回、flush，读取时再做归并。
+- 这条路的潜在收益很明显：
+  - 降低全局 write 锁竞争。
+  - 降低单文件句柄串行瓶颈。
+  - 让写回和 flush 也具备并行性。
+- 但它属于语义层面的设计变化，不是简单的小优化，因为需要重新定义：
+  - 文件组织方式。
+  - flush 完成语义。
+  - reader 的全局归并规则。
+  - rotate / trim / 恢复逻辑。
+  - 全局 backpressure 与分 shard 限流方式。
+
+十二、关于“多 shard 会不会破坏小包聚合”的结论
+- 这是一个真实且重要的问题。
+- 当前单流模型的优势之一，就是所有线程的小日志都能汇聚到同一个 batch / chunk 中，容易把小包拼大，摊薄压缩、加密、flush 的固定成本。
+- 如果简单按 `thread_id` 或 hash 把日志路由到固定 shard，而 shard 内不继续做足够的聚合，那么：
+  - 每个 shard 看到的流量变少。
+  - chunk 更容易变小。
+  - flush 更容易变频繁。
+  - 压缩率可能变差。
+  - 小包性能可能反而退化。
+- 所以 shard 化真正合理的形态，不是“每条日志直接碎写”，而是：
+  - 先把日志路由到 shard。
+  - shard 内仍然继续做 pending queue、batch 聚合、chunk 聚合。
+  - 最终形成“多个中等大小的 chunk 流”，而不是“一堆零散小文件块”。
+- 这本质上是在两种目标之间做平衡：
+  - 单流聚合更强，但串行瓶颈更重。
+  - 多 shard 并行更强，但全局聚合能力会下降。
+- 如果以后真走 shard 化，关键设计点应优先关注：
+  - shard_count 不能盲目等于前台线程数。
+  - shard 内必须继续合批。
+  - flush 策略不能过于激进。
+  - reader 必须有稳定可重复的归并顺序，例如 `(timestamp, shard_id, sequence)`。
+
+十三、2026-04-10：active/archive 路径重构
+涉及文件
+- include/logger/sinks/effective_protocol.h
+- include/logger/sinks/effective_log_file_manager.h
+- include/logger/sinks/effective_decoder.h
+- src/sinks/effective_log_file_manager.cc
+- src/sinks/effective_decoder.cc
+
+改动
+- 把 active 文件与 archive 文件的协议头拆开，active 路径只保留写入所需的最小头部，archive 路径单独持有压缩、加密和公钥相关头部。
+- active 文件不再走 archive 解码语义，decoder 只负责读取 archive 中已经加密的日志文件。
+- rollover 后新增后台 archive 线程，对关闭后的 `.log` 文件执行“读出 -> zstd 压缩 -> AES 加密 -> 写成 `.archive` -> 删除原文件”。
+- `EffectiveLogFileManager` 构造时预先完成 ECDH 共享密钥协商，归档阶段直接复用。
+
+结论
+- 热路径和归档路径的职责被明确拆开，活跃写入阶段不再承担 archive 语义。
+- 压缩、加密后移到 rollover 之后，明显更符合日志系统的主流做法，也更有利于保住前台吞吐。
+
+十四、2026-04-10：写路径继续压缩固定成本
+涉及文件
+- include/logger/sinks/effective_sink.h
+- include/logger/sinks/effective_log_file_manager.h
+- src/sinks/effective_sink.cc
+- src/sinks/effective_log_file_manager.cc
+- benchmark/logger_benchmark_round1.cc
+
+改动
+- process worker 恢复为 worker-local zstd 压缩，物理写入单元统一为 chunk，保留单条日志 record 语义。
+- write worker 支持一次 drain 多个 ready batch，减少串行写回阶段的协调频率。
+- active 文件大小改成内存缓存，避免每个 chunk 追加前都查询文件大小。
+- 当前日期字符串改成按天缓存，减少 `ResolveWritablePath()` 中的时间格式化开销。
+- inflight 容量释放改成按 batch 一次性归还，避免写回后逐条释放保留容量。
+- 给 write/file 路径加了轻量埋点，拆出 `resolve/open/write_header/write_payload/flush` 的耗时占比；最终默认保持关闭，避免 benchmark 被埋点反向污染。
+- 试过把 flush 阈值从 `8 chunk / 1 MiB` 放大到 `16 chunk / 2 MiB`，再回调到 `12 chunk / 1 MiB`。
+
+结论
+- `resolve` 占比在缓存日期和文件大小后明显下降，但新的主要瓶颈会转移到 `flush` 和 `write_payload`。
+- 只靠放宽 flush 频率不能稳定提升总吞吐；flush 次数下降不等于端到端性能必然上涨。
+- 精简 header 和层级本身能省一点，但远不如“压缩粒度、压缩位置、写回串行段固定成本”对性能更敏感。
+
+十五、2026-04-10：当前版本与 spdlog async 的横向比较
+建议命令
+- `taskset -c 0-3 ./build-release-bench/benchmark/logger_benchmark_round1 --benchmark_filter='(BM_EffectiveLogger|BM_SpdlogAsync)/(64|128|1024|4096)/.*/threads:(1|4)$'`
+
+当前一轮观察值
+- Effective `64B/1T`: `1.910M/s`，spdlog async `64B/1T`: `1.997M/s`
+- Effective `64B/4T`: `1.911M/s`，spdlog async `64B/4T`: `589.8k/s`
+- Effective `128B/1T`: `1.477M/s`，spdlog async `128B/1T`: `2.150M/s`
+- Effective `128B/4T`: `1.728M/s`，spdlog async `128B/4T`: `1.000M/s`
+- Effective `1024B/1T`: `1.291M/s`，spdlog async `1024B/1T`: `648.3k/s`
+- Effective `1024B/4T`: `1.070M/s`，spdlog async `1024B/4T`: `673.1k/s`
+- Effective `4096B/1T`: `473.3k/s`，spdlog async `4096B/1T`: `212.3k/s`
+- Effective `4096B/4T`: `281.4k/s`，spdlog async `4096B/4T`: `249.7k/s`
+
+结论
+- 单线程小包下，当前版本仍然略弱于 `spdlog async`。
+- 一旦进入 4 线程或中大包场景，当前版本已经普遍领先，尤其 `64B/4T`、`1024B/1T`、`4096B/1T` 这些点位更明显。
+- 可以把当前阶段的定位概括为：不是“全面碾压 `spdlog`”，而是“多线程和中大包吞吐已经建立优势，单线程极小包仍有优化空间”。
+
 下次如果要快速接续，直接先读取这个文件即可：
 - `performance_summary_2026-04-09.txt`
