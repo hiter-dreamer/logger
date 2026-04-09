@@ -5,6 +5,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 
@@ -42,12 +43,16 @@ void ValidateChunkHeader(const EffectiveChunkHeader& header,
         BuildDecodeErrorMessage("invalid_chunk_version", file_path, offset));
   }
   if (header.compression_algorithm !=
-      static_cast<uint16_t>(EffectiveCompressionAlgorithm::kZstd)) {
+          static_cast<uint16_t>(EffectiveCompressionAlgorithm::kNone) &&
+      header.compression_algorithm !=
+          static_cast<uint16_t>(EffectiveCompressionAlgorithm::kZstd)) {
     throw std::runtime_error(BuildDecodeErrorMessage(
         "unsupported_chunk_compression", file_path, offset));
   }
   if (header.encryption_algorithm !=
-      static_cast<uint16_t>(EffectiveEncryptionAlgorithm::kAesGcm)) {
+          static_cast<uint16_t>(EffectiveEncryptionAlgorithm::kNone) &&
+      header.encryption_algorithm !=
+          static_cast<uint16_t>(EffectiveEncryptionAlgorithm::kAesGcm)) {
     throw std::runtime_error(BuildDecodeErrorMessage(
         "unsupported_chunk_encryption", file_path, offset));
   }
@@ -70,6 +75,7 @@ void ValidateChunkPayloadSize(uint64_t chunk_size,
 }
 
 void ValidateItemHeader(const EffectiveItemHeader& header,
+                        const EffectiveChunkHeader& chunk_header,
                         const std::filesystem::path& file_path, size_t offset) {
   if (header.magic != EffectiveItemHeader::kMagic) {
     throw std::runtime_error(
@@ -79,7 +85,9 @@ void ValidateItemHeader(const EffectiveItemHeader& header,
     throw std::runtime_error(
         BuildDecodeErrorMessage("invalid_item_version", file_path, offset));
   }
-  if (header.size < kMinGcmBinaryPayloadBytes) {
+  if (chunk_header.encryption_algorithm ==
+          static_cast<uint16_t>(EffectiveEncryptionAlgorithm::kAesGcm) &&
+      header.size < kMinGcmBinaryPayloadBytes) {
     throw std::runtime_error(BuildDecodeErrorMessage(
         "item_payload_too_small_for_gcm", file_path, offset));
   }
@@ -143,13 +151,21 @@ DecodeEffectiveLogFile(const std::filesystem::path& file_path,
     }
     file_offset += chunk_payload.size();
 
-    const std::string sender_public_key(chunk_header.pub_key,
-                                        chunk_header.pub_key_size);
-    const std::string shared_secret =
-        crypt::GenECDHSharedSecret(receiver_private_key, sender_public_key);
-    crypt::AESCrypt cryptor(shared_secret);
-    compress::ZstdCompress compressor;
-    compressor.ResetDecompressStream();
+    std::unique_ptr<crypt::AESCrypt> cryptor;
+    if (chunk_header.encryption_algorithm ==
+        static_cast<uint16_t>(EffectiveEncryptionAlgorithm::kAesGcm)) {
+      const std::string sender_public_key(chunk_header.pub_key,
+                                          chunk_header.pub_key_size);
+      const std::string shared_secret =
+          crypt::GenECDHSharedSecret(receiver_private_key, sender_public_key);
+      cryptor = std::make_unique<crypt::AESCrypt>(shared_secret);
+    }
+    std::unique_ptr<compress::ZstdCompress> compressor;
+    if (chunk_header.compression_algorithm ==
+        static_cast<uint16_t>(EffectiveCompressionAlgorithm::kZstd)) {
+      compressor = std::make_unique<compress::ZstdCompress>();
+      compressor->ResetDecompressStream();
+    }
 
     DecodedEffectiveChunk decoded_chunk;
     decoded_chunk.header = chunk_header;
@@ -164,8 +180,8 @@ DecodeEffectiveLogFile(const std::filesystem::path& file_path,
       }
       std::memcpy(&item_header, chunk_payload.data() + chunk_offset,
                   sizeof(item_header));
-      ValidateItemHeader(
-          item_header, file_path, file_offset - chunk_payload.size() + chunk_offset);
+      ValidateItemHeader(item_header, chunk_header, file_path,
+                         file_offset - chunk_payload.size() + chunk_offset);
       chunk_offset += sizeof(item_header);
 
       if (chunk_payload.size() - chunk_offset < item_header.size) {
@@ -174,21 +190,30 @@ DecodeEffectiveLogFile(const std::filesystem::path& file_path,
             file_offset - chunk_payload.size() + chunk_offset));
       }
 
-      const char* encrypted_data = chunk_payload.data() + chunk_offset;
-      std::string compressed_data;
-      try {
-        compressed_data = cryptor.Decrypt(encrypted_data, item_header.size);
-      } catch (const std::exception&) {
-        throw std::runtime_error(BuildDecodeErrorMessage(
-            "decrypt_item_payload", file_path,
-            file_offset - chunk_payload.size() + chunk_offset));
+      std::string serialized_message;
+      if (chunk_header.encryption_algorithm ==
+          static_cast<uint16_t>(EffectiveEncryptionAlgorithm::kAesGcm)) {
+        const char* encrypted_data = chunk_payload.data() + chunk_offset;
+        std::string compressed_data;
+        try {
+          serialized_message = cryptor->Decrypt(encrypted_data, item_header.size);
+        } catch (const std::exception&) {
+          throw std::runtime_error(BuildDecodeErrorMessage(
+              "decrypt_item_payload", file_path,
+              file_offset - chunk_payload.size() + chunk_offset));
+        }
+      } else {
+        serialized_message.assign(chunk_payload.data() + chunk_offset,
+                                  item_header.size);
       }
 
       const size_t item_offset =
           file_offset - chunk_payload.size() + chunk_offset;
-      const std::string serialized_message =
-          DecompressItemPayloadWithBoundaryRecovery(&compressor, compressed_data,
-                                                    file_path, item_offset);
+      if (chunk_header.compression_algorithm ==
+          static_cast<uint16_t>(EffectiveCompressionAlgorithm::kZstd)) {
+        serialized_message = DecompressItemPayloadWithBoundaryRecovery(
+            compressor.get(), serialized_message, file_path, item_offset);
+      }
 
       EffectiveMsg parsed_message;
       if (!parsed_message.ParseFromArray(serialized_message.data(),

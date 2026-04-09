@@ -8,9 +8,7 @@
 #include <thread>
 #include <utility>
 
-#include "compress/zstd_compress.h"
 #include "context/executor.h"
-#include "crypt/aes_crypt.h"
 #include "logger/formatter/effective_formatter.h"
 #include "logger/internal_log.h"
 #include "logger/sinks/effective_log_file_manager.h"
@@ -29,8 +27,6 @@ constexpr uint64_t kInfiniteRepeatCount = static_cast<uint64_t>(-1);
 constexpr double kFlushTriggerRatio = 0.6;
 constexpr double kFlushForceRatio = 0.8;
 constexpr size_t kActiveCacheLimitFactor = 2;
-constexpr size_t kEncryptNonceBytes = 12;
-constexpr size_t kEncryptTagBytes = 16;
 constexpr size_t kMaxProcessBatchMessages = 256;
 constexpr size_t kProcessBatchTargetBytes = 256 * 1024;
 
@@ -71,14 +67,6 @@ EffectiveSink::EffectiveSink(Config config) : config_(std::move(config)) {
       EXECUTOR.AddThreadPool(ctx::ThreadPoolTag{kTrimWorkerThreadPoolTagValue});
 
   formatter_ = std::make_shared<EffectiveFormatter>();
-  const crypt::ECDHKeyPair ecdh_key_pair = crypt::GenECDHKey();
-  const std::string local_private_key = ecdh_key_pair.private_key;
-  local_public_key_ = ecdh_key_pair.public_key;
-  shared_secret_ = crypt::GenECDHSharedSecret(local_private_key,
-                                              config_.receiver_public_key);
-
-  compress_ =
-      std::make_unique<compress::ZstdCompress>(config_.compression_level);
   active_cache_ = std::make_unique<MmapAux>(config_.dir / "active_cache");
   flush_cache_ = std::make_unique<MmapAux>(config_.dir / "flush_cache");
   log_file_manager_ = std::make_unique<EffectiveLogFileManager>(
@@ -364,11 +352,6 @@ size_t EffectiveSink::GetMaxChunkPayloadBytes() const {
   return max_single_bytes - sizeof(EffectiveChunkHeader);
 }
 
-size_t EffectiveSink::GetEncryptedPayloadUpperBound(
-    size_t compressed_payload_size) const {
-  return compressed_payload_size + kEncryptNonceBytes + kEncryptTagBytes;
-}
-
 size_t EffectiveSink::GetItemRecordSize(size_t payload_size) const {
   return sizeof(EffectiveItemHeader) + payload_size;
 }
@@ -377,9 +360,7 @@ size_t EffectiveSink::EstimateReservedBytes(const LogMsg& msg) const {
   const size_t estimated_formatted_bytes =
       msg.message.size() + msg.location.file_name.size() +
       msg.location.func_name.size() + 128;
-  return GetItemRecordSize(
-      GetEncryptedPayloadUpperBound(
-          compress_->CompressBound(estimated_formatted_bytes)));
+  return GetItemRecordSize(estimated_formatted_bytes);
 }
 
 void EffectiveSink::WriteItemToActiveCacheLocked(const void* data,
@@ -448,22 +429,9 @@ void EffectiveSink::RunProcessTask() {
 
 void EffectiveSink::ProcessBatchMessages(ProcessBatch process_batch) {
   static thread_local MemoryBuf formatted_buf;
-  static thread_local std::string compressed_buf;
-  static thread_local std::unique_ptr<compress::Compression> worker_compress;
-  static thread_local std::unique_ptr<crypt::Crypt> worker_crypt;
-
-  if (worker_compress == nullptr) {
-    worker_compress =
-        std::make_unique<compress::ZstdCompress>(config_.compression_level);
-  }
-  if (worker_crypt == nullptr) {
-    worker_crypt = std::make_unique<crypt::AESCrypt>(shared_secret_);
-  }
 
   ProcessedBatch processed_batch;
   processed_batch.messages.reserve(process_batch.messages.size());
-  worker_compress->ResetCompressStream();
-  worker_compress->ResetDecompressStream();
   std::shared_ptr<Formatter> formatter =
       std::atomic_load_explicit(&formatter_, std::memory_order_acquire);
   if (formatter == nullptr) {
@@ -473,25 +441,18 @@ void EffectiveSink::ProcessBatchMessages(ProcessBatch process_batch) {
   for (const PendingMessage& pending_message : process_batch.messages) {
     try {
       ProcessPendingMessage(pending_message, formatter.get(), &formatted_buf,
-                            &compressed_buf,
-                            &processed_batch.encrypted_payload_buffer,
-                            worker_compress.get(), worker_crypt.get(),
-                            &processed_batch);
+                            &processed_batch.payload_buffer, &processed_batch);
     } catch (const std::exception& ex) {
       {
         std::lock_guard<std::mutex> lock(mutex_);
         ReleaseReservedCapacityLocked(pending_message.reserved_bytes);
       }
-      worker_compress->ResetCompressStream();
-      worker_compress->ResetDecompressStream();
       RecordBackgroundError("process_message", ex.what());
     } catch (...) {
       {
         std::lock_guard<std::mutex> lock(mutex_);
         ReleaseReservedCapacityLocked(pending_message.reserved_bytes);
       }
-      worker_compress->ResetCompressStream();
-      worker_compress->ResetDecompressStream();
       RecordBackgroundError("process_message", "unknown exception");
     }
   }
@@ -519,9 +480,7 @@ void EffectiveSink::ProcessBatchMessages(ProcessBatch process_batch) {
 
 void EffectiveSink::ProcessPendingMessage(
     const PendingMessage& pending_message, Formatter* formatter,
-    MemoryBuf* formatted_buf, std::string* compressed_buf,
-    std::string* encrypted_payload_buffer,
-    compress::Compression* worker_compress, crypt::Crypt* worker_crypt,
+    MemoryBuf* formatted_buf, std::string* payload_buffer,
     ProcessedBatch* processed_batch) {
   if (formatter == nullptr) {
     throw std::invalid_argument(
@@ -531,34 +490,19 @@ void EffectiveSink::ProcessPendingMessage(
     throw std::invalid_argument(
         "EffectiveSink::ProcessPendingMessage formatted_buf is null");
   }
-  if (compressed_buf == nullptr) {
+  if (payload_buffer == nullptr) {
     throw std::invalid_argument(
-        "EffectiveSink::ProcessPendingMessage compressed_buf is null");
-  }
-  if (encrypted_payload_buffer == nullptr) {
-    throw std::invalid_argument(
-        "EffectiveSink::ProcessPendingMessage encrypted_payload_buffer is null");
+        "EffectiveSink::ProcessPendingMessage payload_buffer is null");
   }
   if (processed_batch == nullptr) {
     throw std::invalid_argument(
         "EffectiveSink::ProcessPendingMessage processed_batch is null");
   }
-  if (worker_compress == nullptr) {
-    throw std::invalid_argument(
-        "EffectiveSink::ProcessPendingMessage worker_compress is null");
-  }
-  if (worker_crypt == nullptr) {
-    throw std::invalid_argument(
-        "EffectiveSink::ProcessPendingMessage worker_crypt is null");
-  }
 
   formatted_buf->clear();
   formatter->Format(pending_message.msg, formatted_buf);
 
-  const size_t compressed_bound =
-      worker_compress->CompressBound(formatted_buf->size());
-  const size_t estimated_write_bytes =
-      GetItemRecordSize(GetEncryptedPayloadUpperBound(compressed_bound));
+  const size_t estimated_write_bytes = GetItemRecordSize(formatted_buf->size());
   if (estimated_write_bytes > GetMaxChunkPayloadBytes()) {
     std::ostringstream message_stream;
     message_stream
@@ -570,37 +514,14 @@ void EffectiveSink::ProcessPendingMessage(
     throw std::runtime_error(message_stream.str());
   }
 
-  compressed_buf->resize(compressed_bound);
-  const size_t compressed_size =
-      worker_compress->Compress(formatted_buf->data(), formatted_buf->size(),
-                                compressed_buf->data(), compressed_buf->size());
-  if (compressed_size == 0) {
-    std::ostringstream message_stream;
-    message_stream
-        << "EffectiveSink::ProcessPendingMessage compress failed, msg_size="
-        << formatted_buf->size();
-    throw std::runtime_error(message_stream.str());
-  }
-  compressed_buf->resize(compressed_size);
-
-  const size_t payload_offset = encrypted_payload_buffer->size();
-  worker_crypt->EncryptAppend(compressed_buf->data(), compressed_size,
-                              encrypted_payload_buffer);
-  const size_t encrypted_payload_size =
-      encrypted_payload_buffer->size() - payload_offset;
-  if (encrypted_payload_size == 0) {
-    std::ostringstream message_stream;
-    message_stream
-        << "EffectiveSink::ProcessPendingMessage encrypt failed, compressed_size="
-        << compressed_size;
-    throw std::runtime_error(message_stream.str());
-  }
+  const size_t payload_offset = payload_buffer->size();
+  payload_buffer->append(formatted_buf->data(), formatted_buf->size());
 
   processed_batch->messages.push_back(
       ProcessedMessage{payload_offset,
-                       static_cast<uint32_t>(encrypted_payload_size),
+                       static_cast<uint32_t>(formatted_buf->size()),
                        pending_message.reserved_bytes,
-                       GetItemRecordSize(encrypted_payload_size)});
+                       estimated_write_bytes});
 }
 
 bool EffectiveSink::TryStartWriteLocked() {
@@ -746,7 +667,7 @@ void EffectiveSink::WriteProcessedMessagesToActiveCacheLocked(
     std::memcpy(cache_data + write_offset, &item_header, sizeof(item_header));
     write_offset += sizeof(item_header);
     std::memcpy(cache_data + write_offset,
-                processed_batch.encrypted_payload_buffer.data() +
+                processed_batch.payload_buffer.data() +
                     processed_message.payload_offset,
                 processed_message.payload_size);
     write_offset += processed_message.payload_size;
@@ -788,17 +709,11 @@ void EffectiveSink::FlushSlaveCacheToFile() {
 
   EffectiveChunkHeader chunk_header;
   chunk_header.size = chunk_size;
-  if (local_public_key_.size() > sizeof(chunk_header.pub_key)) {
-    std::ostringstream message_stream;
-    message_stream << "EffectiveSink::FlushSlaveCacheToFile "
-                      "public_key_too_long failed, dir="
-                   << config_.dir.string() << ", chunk_size=" << chunk_size
-                   << ", public_key_size=" << local_public_key_.size();
-    throw std::runtime_error(message_stream.str());
-  }
-  chunk_header.pub_key_size = static_cast<uint16_t>(local_public_key_.size());
-  std::memcpy(chunk_header.pub_key, local_public_key_.data(),
-              local_public_key_.size());
+  chunk_header.compression_algorithm =
+      static_cast<uint16_t>(EffectiveCompressionAlgorithm::kNone);
+  chunk_header.encryption_algorithm =
+      static_cast<uint16_t>(EffectiveEncryptionAlgorithm::kNone);
+  chunk_header.pub_key_size = 0;
   log_file_manager_->AppendChunk(chunk_header, chunk_data);
 
   bool should_post_next_flush = false;

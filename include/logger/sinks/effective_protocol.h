@@ -5,10 +5,12 @@
 namespace logger {
 
 enum class EffectiveCompressionAlgorithm : uint16_t {
+  kNone = 0,
   kZstd = 1,
 };
 
 enum class EffectiveEncryptionAlgorithm : uint16_t {
+  kNone = 0,
   kAesGcm = 1,
 };
 
@@ -29,9 +31,9 @@ struct EffectiveChunkHeader {
       : magic(kMagic),
         version(kVersion),
         compression_algorithm(
-            static_cast<uint16_t>(EffectiveCompressionAlgorithm::kZstd)),
+            static_cast<uint16_t>(EffectiveCompressionAlgorithm::kNone)),
         encryption_algorithm(
-            static_cast<uint16_t>(EffectiveEncryptionAlgorithm::kAesGcm)),
+            static_cast<uint16_t>(EffectiveEncryptionAlgorithm::kNone)),
         reserved(0),
         pub_key_size(0),
         reserved2(0),

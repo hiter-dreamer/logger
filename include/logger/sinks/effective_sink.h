@@ -13,10 +13,8 @@
 #include <string>
 #include <vector>
 
-#include "compress/compress.h"
 #include "context/context.h"
 #include "context/space.h"
-#include "crypt/crypt.h"
 #include "logger/sinks/effective_protocol.h"
 #include "logger/sinks/sink.h"
 #include "mmap/mmap_aux.h"
@@ -72,7 +70,7 @@ class EffectiveSink final : public LogSink {
   };
 
   struct ProcessedBatch {
-    std::string encrypted_payload_buffer;
+    std::string payload_buffer;
     std::vector<ProcessedMessage> messages;
   };
 
@@ -123,8 +121,6 @@ class EffectiveSink final : public LogSink {
 
   size_t GetMaxChunkPayloadBytes() const;
 
-  size_t GetEncryptedPayloadUpperBound(size_t compressed_payload_size) const;
-
   size_t GetItemRecordSize(size_t payload_size) const;
 
   size_t EstimateReservedBytes(const LogMsg& msg) const;
@@ -142,10 +138,7 @@ class EffectiveSink final : public LogSink {
   void ProcessPendingMessage(const PendingMessage& pending_message,
                              Formatter* formatter,
                              MemoryBuf* formatted_buf,
-                             std::string* compressed_buf,
-                             std::string* encrypted_payload_buffer,
-                             compress::Compression* worker_compress,
-                             crypt::Crypt* worker_crypt,
+                             std::string* payload_buffer,
                              ProcessedBatch* processed_batch);
 
   bool TryStartWriteLocked();
@@ -186,12 +179,9 @@ class EffectiveSink final : public LogSink {
   ctx::ThreadPoolTag write_worker_tag_{0};
   ctx::ThreadPoolTag flush_worker_tag_{0};
   ctx::ThreadPoolTag trim_worker_tag_{0};
-  std::unique_ptr<compress::Compression> compress_;
   std::unique_ptr<MmapAux> active_cache_;
   std::unique_ptr<MmapAux> flush_cache_;
   std::unique_ptr<EffectiveLogFileManager> log_file_manager_;
-  std::string local_public_key_;
-  std::string shared_secret_;
   std::string last_background_error_;
   std::string last_drop_reason_;
   std::deque<PendingMessage> pending_messages_;
