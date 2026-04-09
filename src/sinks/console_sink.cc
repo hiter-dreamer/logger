@@ -19,6 +19,7 @@ void ConsoleSink::Log(const LogMsg& msg) {
   if (msg.level == LogLevel::kOff) {
     return;
   }
+  std::lock_guard<std::mutex> lock(mutex_);
   MemoryBuf buf;
   formatter_->Format(msg, &buf);
   std::FILE* output_stream = GetOutputStream(msg.level);
@@ -40,6 +41,7 @@ void ConsoleSink::SetFormatter(std::unique_ptr<Formatter> formatter) {
   if (formatter == nullptr) {
     throw std::invalid_argument("ConsoleSink::SetFormatter formatter is null");
   }
+  std::lock_guard<std::mutex> lock(mutex_);
   formatter_ = std::move(formatter);
 }
 

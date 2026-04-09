@@ -25,6 +25,7 @@ class ConsoleSink : public LogSink {
 
   bool TryEnableVirtualTerminal(std::FILE* output_stream) const noexcept;
 
+  mutable std::mutex mutex_;
   std::unique_ptr<Formatter> formatter_;
   mutable std::once_flag stdout_color_init_flag_;
   mutable std::once_flag stderr_color_init_flag_;

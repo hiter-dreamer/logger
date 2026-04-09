@@ -10,6 +10,7 @@ LogFactory& LogFactory::GetInstance() {
 }
 
 VariadicLogHandle& LogFactory::GetLogHandle() {
+  std::lock_guard<std::mutex> lock(mutex_);
   if (log_handle_ == nullptr) {
     throw std::runtime_error("VariadicLogHandle is not registered");
   }
@@ -19,6 +20,10 @@ VariadicLogHandle& LogFactory::GetLogHandle() {
 void LogFactory::SetLogHandle(std::shared_ptr<VariadicLogHandle> log_handle) {
   if (log_handle == nullptr) {
     throw std::invalid_argument("VariadicLogHandle registration is null");
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (log_handle_ != nullptr && log_handle_ != log_handle) {
+    throw std::runtime_error("VariadicLogHandle is already registered");
   }
   log_handle_ = log_handle;
 }
