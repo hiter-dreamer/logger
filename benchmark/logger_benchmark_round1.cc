@@ -232,7 +232,6 @@ std::shared_ptr<EffectiveBenchmarkContext> CreateEffectiveContext(
       logger::gigabytes(4),
       65536,
       1,
-      std::nullopt,
   };
   auto sink = std::make_shared<logger::EffectiveSink>(config);
   auto handle = std::make_unique<logger::LogHandle>(sink);

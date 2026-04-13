@@ -17,7 +17,6 @@
 #include "context/space.h"
 #include "logger/sinks/effective_protocol.h"
 #include "logger/sinks/sink.h"
-#include "mmap/mmap_aux.h"
 
 namespace logger {
 
@@ -36,7 +35,6 @@ class EffectiveSink final : public LogSink {
     megabytes max_total_file_size{100};    // 总文件大小
     size_t max_pending_messages{4096};     // 前处理队列最大条数
     int compression_level{1};              // zstd压缩级别
-    std::optional<size_t> chunk_target_bytes; // 固定chunk阈值，为空时走比例阈值
   };
   explicit EffectiveSink(Config config);
 
@@ -78,12 +76,6 @@ class EffectiveSink final : public LogSink {
     std::vector<PendingMessage> messages;
   };
 
-  enum class FlushState {
-    kIdle,
-    kScheduled,
-    kRunning,
-  };
-
   enum class WriteState {
     kIdle,
     kScheduled,
@@ -98,24 +90,10 @@ class EffectiveSink final : public LogSink {
 
   std::vector<ctx::ThreadPoolTag> CollectProcessTasksToStartLocked();
 
-  void SwapWriteCachesLocked();
-
-  bool ShouldTriggerFlushLocked() const;
-
-  bool ShouldForceFlushLocked() const;
-
-  bool ShouldBlockProducerLocked(size_t next_write_bytes) const;
-
-  bool HasPendingFlushWorkLocked() const;
-
-  bool TryStartFlushLocked(bool force_flush);
-
   bool WouldExceedInFlightCapacityLocked(size_t reserved_bytes) const;
 
   void ReleaseReservedCapacityLocked(size_t released_message_count,
                                      size_t released_reserved_bytes);
-
-  size_t GetActiveCacheLimitBytes() const;
 
   size_t GetMaxInFlightBytes() const;
 
@@ -147,10 +125,6 @@ class EffectiveSink final : public LogSink {
 
   void WriteProcessedBatch(const ProcessedBatch& processed_batch);
 
-  void PostFlushTask();
-
-  void FlushSlaveCacheToFile();
-
   void TrimLogFiles();
 
   void RecordBackgroundError(const char* stage,
@@ -159,8 +133,6 @@ class EffectiveSink final : public LogSink {
   void RecordDroppedMessageLocked(const LogMsg& msg, const char* reason);
 
   void ResetProcessStateAfterFailure();
-
-  void ResetFlushStateAfterFailure();
 
  private:
   Config config_;
@@ -171,10 +143,7 @@ class EffectiveSink final : public LogSink {
   std::shared_ptr<Formatter> formatter_;
   std::vector<ctx::ThreadPoolTag> process_worker_tags_;
   ctx::ThreadPoolTag write_worker_tag_{0};
-  ctx::ThreadPoolTag flush_worker_tag_{0};
   ctx::ThreadPoolTag trim_worker_tag_{0};
-  std::unique_ptr<MmapAux> active_cache_;
-  std::unique_ptr<MmapAux> flush_cache_;
   std::unique_ptr<EffectiveLogFileManager> log_file_manager_;
   std::string last_background_error_;
   std::string last_drop_reason_;
@@ -191,7 +160,6 @@ class EffectiveSink final : public LogSink {
   uint64_t next_batch_id_{0};
   uint64_t next_write_batch_id_{0};
   WriteState write_state_{WriteState::kIdle};
-  FlushState flush_state_{FlushState::kIdle};
   std::optional<ctx::RepeatedTaskId> trim_task_id_;
 };
 

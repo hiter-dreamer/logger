@@ -50,7 +50,7 @@ struct ArchiveFileHeader {
       : magic(kMagic),
         version(kVersion),
         compression_algorithm(
-            static_cast<uint16_t>(EffectiveCompressionAlgorithm::kZstd)),
+            static_cast<uint16_t>(EffectiveCompressionAlgorithm::kNone)),
         encryption_algorithm(
             static_cast<uint16_t>(EffectiveEncryptionAlgorithm::kAesGcm)),
         reserved(0),

@@ -22,12 +22,8 @@ namespace {
 
 constexpr uint64_t kProcessWorkerTagBaseValue = 20001;
 constexpr uint64_t kWriteWorkerThreadPoolTagValue = 20021;
-constexpr uint64_t kFlushWriterThreadPoolTagValue = 20022;
 constexpr uint64_t kTrimWorkerThreadPoolTagValue = 20023;
 constexpr uint64_t kInfiniteRepeatCount = static_cast<uint64_t>(-1);
-constexpr double kFlushTriggerRatio = 0.6;
-constexpr double kFlushForceRatio = 0.8;
-constexpr size_t kActiveCacheLimitFactor = 2;
 constexpr size_t kMaxProcessBatchMessages = 256;
 constexpr size_t kProcessBatchTargetBytes = 256 * 1024;
 constexpr size_t kMaxWriteDrainBatches = 16;
@@ -63,37 +59,15 @@ EffectiveSink::EffectiveSink(Config config) : config_(std::move(config)) {
   }
   write_worker_tag_ =
       EXECUTOR.AddThreadPool(ctx::ThreadPoolTag{kWriteWorkerThreadPoolTagValue});
-  flush_worker_tag_ =
-      EXECUTOR.AddThreadPool(ctx::ThreadPoolTag{kFlushWriterThreadPoolTagValue});
   trim_worker_tag_ =
       EXECUTOR.AddThreadPool(ctx::ThreadPoolTag{kTrimWorkerThreadPoolTagValue});
 
   formatter_ = std::make_shared<EffectiveFormatter>();
-  active_cache_ = std::make_unique<MmapAux>(config_.dir / "active_cache");
-  flush_cache_ = std::make_unique<MmapAux>(config_.dir / "flush_cache");
   log_file_manager_ = std::make_unique<EffectiveLogFileManager>(
       config_.dir, config_.business_name, config_.receiver_public_key,
-      config_.compression_level, config_.max_single_file_size,
+      config_.max_single_file_size,
       config_.max_total_file_size);
   log_file_manager_->RecoverTrackedFileSize();
-
-  if (!flush_cache_->Empty()) {
-    flush_state_ = FlushState::kScheduled;
-    PostFlushTask();
-    WAIT_TASK_IDLE(flush_worker_tag_);
-  }
-
-  bool should_post_recovered_flush = false;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    should_post_recovered_flush = TryStartFlushLocked(true);
-  }
-  if (should_post_recovered_flush) {
-    PostFlushTask();
-  }
-  if (flush_state_ != FlushState::kIdle) {
-    WAIT_TASK_IDLE(flush_worker_tag_);
-  }
 
   trim_task_id_ = POST_REPEATED_TASK(
       trim_worker_tag_,
@@ -123,7 +97,6 @@ EffectiveSink::~EffectiveSink() {
     RecordBackgroundError("destructor_flush", "unknown exception");
   }
   WAIT_TASK_IDLE(write_worker_tag_);
-  WAIT_TASK_IDLE(flush_worker_tag_);
   for (const ctx::ThreadPoolTag worker_tag : process_worker_tags_) {
     WAIT_TASK_IDLE(worker_tag);
   }
@@ -171,7 +144,6 @@ void EffectiveSink::Flush() {
   while (true) {
     std::vector<ctx::ThreadPoolTag> worker_tags;
     bool should_post_write_task = false;
-    bool should_post_flush_task = false;
     const uint64_t background_error_count_before_wait =
         GetBackgroundErrorCount();
     {
@@ -183,9 +155,6 @@ void EffectiveSink::Flush() {
       if (!HasPendingProcessWorkLocked()) {
         should_post_write_task = TryStartWriteLocked();
       }
-      if (!HasPendingProcessWorkLocked() && !HasPendingWriteWorkLocked()) {
-        should_post_flush_task = TryStartFlushLocked(true);
-      }
     }
     for (const ctx::ThreadPoolTag worker_tag : worker_tags) {
       PostProcessTask(worker_tag);
@@ -193,14 +162,10 @@ void EffectiveSink::Flush() {
     if (should_post_write_task) {
       PostWriteTask();
     }
-    if (should_post_flush_task) {
-      PostFlushTask();
-    }
     for (const ctx::ThreadPoolTag worker_tag : process_worker_tags_) {
       WAIT_TASK_IDLE(worker_tag);
     }
     WAIT_TASK_IDLE(write_worker_tag_);
-    WAIT_TASK_IDLE(flush_worker_tag_);
     if (GetBackgroundErrorCount() != background_error_count_before_wait) {
       throw std::runtime_error(GetLastBackgroundError());
     }
@@ -253,8 +218,7 @@ bool EffectiveSink::HasPendingWriteWorkLocked() const {
 }
 
 bool EffectiveSink::HasPendingWorkLocked() const {
-  return HasPendingProcessWorkLocked() || HasPendingWriteWorkLocked() ||
-         HasPendingFlushWorkLocked();
+  return HasPendingProcessWorkLocked() || HasPendingWriteWorkLocked();
 }
 
 std::vector<ctx::ThreadPoolTag> EffectiveSink::CollectProcessTasksToStartLocked() {
@@ -273,69 +237,12 @@ std::vector<ctx::ThreadPoolTag> EffectiveSink::CollectProcessTasksToStartLocked(
   return worker_tags;
 }
 
-void EffectiveSink::SwapWriteCachesLocked() {
-  std::swap(active_cache_, flush_cache_);
-}
-
-bool EffectiveSink::ShouldTriggerFlushLocked() const {
-  if (config_.chunk_target_bytes.has_value()) {
-    return active_cache_->Size() >= config_.chunk_target_bytes.value();
-  }
-  return active_cache_->GetRatio() >= kFlushTriggerRatio;
-}
-
-bool EffectiveSink::ShouldForceFlushLocked() const {
-  if (config_.chunk_target_bytes.has_value()) {
-    return active_cache_->Size() >= config_.chunk_target_bytes.value();
-  }
-  return active_cache_->GetRatio() >= kFlushForceRatio;
-}
-
-bool EffectiveSink::ShouldBlockProducerLocked(size_t next_write_bytes) const {
-  if (flush_state_ == FlushState::kIdle) {
-    return false;
-  }
-  return active_cache_->Size() + next_write_bytes > GetActiveCacheLimitBytes();
-}
-
-bool EffectiveSink::HasPendingFlushWorkLocked() const {
-  return flush_state_ != FlushState::kIdle || !active_cache_->Empty() ||
-         !flush_cache_->Empty();
-}
-
-bool EffectiveSink::TryStartFlushLocked(bool force_flush) {
-  if (flush_state_ != FlushState::kIdle) {
-    return false;
-  }
-  if (!flush_cache_->Empty()) {
-    flush_state_ = FlushState::kScheduled;
-    return true;
-  }
-  if (active_cache_->Empty()) {
-    return false;
-  }
-
-  const bool should_flush = force_flush || is_stopping_.load() ||
-                            ShouldForceFlushLocked() ||
-                            ShouldTriggerFlushLocked() ||
-                            active_cache_->Size() >= GetActiveCacheLimitBytes();
-  if (!should_flush) {
-    return false;
-  }
-
-  SwapWriteCachesLocked();
-  flush_state_ = FlushState::kScheduled;
-  return true;
-}
-
 bool EffectiveSink::WouldExceedInFlightCapacityLocked(
     size_t reserved_bytes) const {
   if (inflight_message_count_ >= config_.max_pending_messages) {
     return true;
   }
-  const size_t total_inflight_bytes =
-      reserved_pipeline_bytes_ + active_cache_->Size() + flush_cache_->Size();
-  return total_inflight_bytes + reserved_bytes > GetMaxInFlightBytes();
+  return reserved_pipeline_bytes_ + reserved_bytes > GetMaxInFlightBytes();
 }
 
 void EffectiveSink::ReleaseReservedCapacityLocked(
@@ -360,13 +267,9 @@ void EffectiveSink::ReleaseReservedCapacityLocked(
   queue_cv_.notify_all();
 }
 
-size_t EffectiveSink::GetActiveCacheLimitBytes() const {
-  const bytes single_bytes = space_cast<bytes>(config_.max_single_file_size);
-  return single_bytes.count() * kActiveCacheLimitFactor;
-}
-
 size_t EffectiveSink::GetMaxInFlightBytes() const {
-  return GetActiveCacheLimitBytes() + GetMaxChunkPayloadBytes();
+  const bytes single_bytes = space_cast<bytes>(config_.max_single_file_size);
+  return single_bytes.count() * 2 + GetMaxChunkPayloadBytes();
 }
 
 size_t EffectiveSink::GetMaxChunkPayloadBytes() const {
@@ -648,58 +551,6 @@ void EffectiveSink::WriteProcessedBatch(const ProcessedBatch& processed_batch) {
   }
 }
 
-void EffectiveSink::PostFlushTask() {
-  POST_TASK(flush_worker_tag_, [this]() {
-    try {
-      FlushSlaveCacheToFile();
-    } catch (const std::exception& ex) {
-      ResetFlushStateAfterFailure();
-      RecordBackgroundError("flush", ex.what());
-    } catch (...) {
-      ResetFlushStateAfterFailure();
-      RecordBackgroundError("flush", "unknown exception");
-    }
-  });
-}
-
-void EffectiveSink::FlushSlaveCacheToFile() {
-  TimerCount("FlushSlaveCacheToFile");
-  size_t chunk_size = 0;
-  const void* chunk_data = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (flush_state_ == FlushState::kIdle) {
-      return;
-    }
-    if (flush_cache_->Empty()) {
-      flush_state_ = FlushState::kIdle;
-      return;
-    }
-    flush_state_ = FlushState::kRunning;
-    chunk_size = flush_cache_->Size();
-    chunk_data = flush_cache_->Data();
-  }
-
-  ActiveChunkHeader chunk_header;
-  chunk_header.version = ActiveChunkHeader::kVersion;
-  chunk_header.record_count = 0;
-  chunk_header.payload_size = chunk_size;
-  chunk_header.compression_algorithm =
-      static_cast<uint16_t>(EffectiveCompressionAlgorithm::kNone);
-  log_file_manager_->AppendChunk(chunk_header, chunk_data);
-
-  bool should_post_next_flush = false;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    flush_cache_->Clear();
-    flush_state_ = FlushState::kIdle;
-    should_post_next_flush = TryStartFlushLocked(false);
-  }
-  if (should_post_next_flush) {
-    PostFlushTask();
-  }
-}
-
 void EffectiveSink::TrimLogFiles() {
   if (is_stopping_.load()) {
     return;
@@ -742,12 +593,6 @@ void EffectiveSink::RecordDroppedMessageLocked(const LogMsg& msg,
     last_drop_reason_ = message_stream.str();
   }
   dropped_message_count_.fetch_add(1);
-}
-
-void EffectiveSink::ResetFlushStateAfterFailure() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  flush_state_ = FlushState::kIdle;
-  queue_cv_.notify_all();
 }
 
 void EffectiveSink::ResetProcessStateAfterFailure() {

@@ -67,7 +67,7 @@ void ValidateArchiveHeader(const ArchiveFileHeader& header,
         BuildDecodeErrorMessage("invalid_archive_version", file_path, 0));
   }
   if (header.compression_algorithm !=
-      static_cast<uint16_t>(EffectiveCompressionAlgorithm::kZstd)) {
+      static_cast<uint16_t>(EffectiveCompressionAlgorithm::kNone)) {
     throw std::runtime_error(BuildDecodeErrorMessage(
         "unsupported_archive_compression", file_path, 0));
   }
@@ -211,25 +211,16 @@ DecodeEffectiveArchiveFile(const std::filesystem::path& file_path,
   const std::string_view encrypted_payload(
       file_bytes.data() + sizeof(archive_header),
       static_cast<size_t>(archive_header.payload_size));
-  std::string compressed_bytes;
+  std::string decrypted_payload;
   try {
-    compressed_bytes =
+    decrypted_payload =
         cryptor.Decrypt(encrypted_payload.data(), encrypted_payload.size());
   } catch (const std::exception&) {
     throw std::runtime_error(
         BuildDecodeErrorMessage("decrypt_archive_payload", file_path, 0));
   }
 
-  compress::ZstdCompress compressor;
-  compressor.ResetDecompressStream();
-  std::string original_log_bytes;
-  try {
-    original_log_bytes =
-        compressor.Decompress(compressed_bytes.data(), compressed_bytes.size());
-  } catch (const std::exception&) {
-    throw std::runtime_error(
-        BuildDecodeErrorMessage("decompress_archive_payload", file_path, 0));
-  }
+  std::string original_log_bytes = std::move(decrypted_payload);
 
   if (archive_header.original_size != 0 &&
       original_log_bytes.size() != archive_header.original_size) {

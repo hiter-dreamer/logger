@@ -10,7 +10,6 @@
 #include <stdexcept>
 #include <vector>
 
-#include "compress/zstd_compress.h"
 #include "crypt/aes_crypt.h"
 #include "crypt/crypt.h"
 #include "logger/internal_log.h"
@@ -54,13 +53,11 @@ void IncrementProfileCounter(AtomicCounter* counter) {
 
 std::string BuildFileWriteErrorMessage(const char* stage,
                                        const std::filesystem::path& file_path,
-                                       size_t chunk_size,
-                                       size_t public_key_size) {
+                                       size_t chunk_size) {
   std::ostringstream message_stream;
   message_stream << "EffectiveLogFileManager::AppendChunk " << stage
                  << " failed, file_path=" << file_path.string()
-                 << ", chunk_size=" << chunk_size
-                 << ", public_key_size=" << public_key_size;
+                 << ", chunk_size=" << chunk_size;
   return message_stream.str();
 }
 
@@ -99,36 +96,15 @@ void WriteBinaryFile(const std::filesystem::path& file_path,
   }
 }
 
-std::string CompressArchivePayload(const std::string& input,
-                                   const int compression_level) {
-  if (input.empty()) {
-    throw std::invalid_argument("archive input is empty");
-  }
-  logger::compress::ZstdCompress compressor(compression_level);
-  compressor.ResetCompressStream();
-  std::string compressed;
-  compressed.resize(compressor.CompressBound(input.size()) + ZSTD_CStreamOutSize());
-  const size_t compressed_size =
-      compressor.Compress(input.data(), input.size(), compressed.data(),
-                          compressed.size());
-  std::string finish_buffer(ZSTD_CStreamOutSize(), '\0');
-  const size_t finish_size =
-      compressor.FinishCompressStream(finish_buffer.data(), finish_buffer.size());
-  compressed.resize(compressed_size);
-  compressed.append(finish_buffer.data(), finish_size);
-  return compressed;
-}
-
 } // namespace
 
 EffectiveLogFileManager::EffectiveLogFileManager(
     std::filesystem::path root_dir, std::string business_name,
-    std::string receiver_public_key, int compression_level,
+    std::string receiver_public_key,
     megabytes max_single_file_size, megabytes max_total_file_size)
     : root_dir_(std::move(root_dir)),
       business_name_(std::move(business_name)),
       receiver_public_key_(std::move(receiver_public_key)),
-      compression_level_(compression_level),
       max_single_file_size_(max_single_file_size),
       max_total_file_size_(max_total_file_size) {
   if (receiver_public_key_.empty()) {
@@ -210,7 +186,7 @@ void EffectiveLogFileManager::AppendChunk(const ActiveChunkHeader& chunk_header,
   AddProfileDuration(&write_header_ns_, write_header_begin, write_header_end);
   if (!active_log_stream_.good()) {
     throw std::runtime_error(BuildFileWriteErrorMessage(
-        "write_chunk_header", file_path, chunk_header.payload_size, 0));
+        "write_chunk_header", file_path, chunk_header.payload_size));
   }
 
   const auto write_payload_begin = GetProfileNow();
@@ -220,7 +196,7 @@ void EffectiveLogFileManager::AppendChunk(const ActiveChunkHeader& chunk_header,
   AddProfileDuration(&write_payload_ns_, write_payload_begin, write_payload_end);
   if (!active_log_stream_.good()) {
     throw std::runtime_error(BuildFileWriteErrorMessage(
-        "write_chunk_payload", file_path, chunk_header.payload_size, 0));
+        "write_chunk_payload", file_path, chunk_header.payload_size));
   }
 
   active_log_file_size_ += append_bytes;
@@ -328,7 +304,7 @@ void EffectiveLogFileManager::OpenActiveLogStreamLocked(
   active_log_stream_.open(file_path, std::ios::binary | std::ios::app);
   if (!active_log_stream_.is_open()) {
     throw std::runtime_error(BuildFileWriteErrorMessage(
-        "open", file_path, 0, 0));
+        "open", file_path, 0));
   }
   active_log_file_size_ =
       std::filesystem::exists(file_path) ? fs::GetFileSize(file_path) : 0;
@@ -353,7 +329,7 @@ void EffectiveLogFileManager::FlushActiveLogStreamLocked(
   IncrementProfileCounter(&flush_count_);
   if (!active_log_stream_.good()) {
     throw std::runtime_error(BuildFileWriteErrorMessage(
-        "flush", file_path, pending_flush_bytes_, 0));
+        "flush", file_path, pending_flush_bytes_));
   }
   pending_flush_bytes_ = 0;
   pending_flush_chunks_ = 0;
@@ -427,15 +403,6 @@ std::filesystem::path EffectiveLogFileManager::BuildDailyDir(
   return BuildBusinessDir() / date_stamp;
 }
 
-std::string EffectiveLogFileManager::BuildCurrentDateStamp() const {
-  std::time_t now = std::time(nullptr);
-  std::tm local_tm;
-  LocalTime(&local_tm, &now);
-  char date_buf[16] = {0};
-  std::strftime(date_buf, sizeof(date_buf), "%Y%m%d", &local_tm);
-  return date_buf;
-}
-
 const std::string& EffectiveLogFileManager::GetCurrentDateStampLocked() {
   const std::time_t now = std::time(nullptr);
   if (!cached_current_date_stamp_.empty() && now < next_date_refresh_time_) {
@@ -478,15 +445,6 @@ std::filesystem::path EffectiveLogFileManager::BuildIndexedDailyLogPath(
     const std::string& date_stamp, int path_index) const {
   return BuildDailyDir(date_stamp) /
          (BuildBaseFileName() + "_" + std::to_string(path_index) + ".log");
-}
-
-std::string EffectiveLogFileManager::ExtractDateStamp(
-    const std::filesystem::path& file_path) const {
-  const std::filesystem::path parent_dir = file_path.parent_path();
-  if (parent_dir.parent_path() != BuildBusinessDir()) {
-    return "";
-  }
-  return parent_dir.filename().string();
 }
 
 bool EffectiveLogFileManager::HasArchiveError() const {
@@ -566,13 +524,13 @@ void EffectiveLogFileManager::ArchiveLogFile(
   }
 
   const std::string source_data = ReadBinaryFile(file_path);
-  const std::string compressed_data =
-      CompressArchivePayload(source_data, compression_level_);
   crypt::AESCrypt cryptor(shared_secret_);
   std::string encrypted_data;
-  cryptor.Encrypt(compressed_data.data(), compressed_data.size(), encrypted_data);
+  cryptor.Encrypt(source_data.data(), source_data.size(), encrypted_data);
 
   ArchiveFileHeader archive_header;
+  archive_header.compression_algorithm =
+      static_cast<uint16_t>(EffectiveCompressionAlgorithm::kNone);
   archive_header.original_size = source_data.size();
   archive_header.payload_size = encrypted_data.size();
   archive_header.pub_key_size = static_cast<uint16_t>(local_public_key_.size());

@@ -32,7 +32,6 @@ class EffectiveLogFileManager {
   EffectiveLogFileManager(std::filesystem::path root_dir,
                           std::string business_name,
                           std::string receiver_public_key,
-                          int compression_level,
                           megabytes max_single_file_size,
                           megabytes max_total_file_size);
   ~EffectiveLogFileManager();
@@ -64,8 +63,6 @@ class EffectiveLogFileManager {
 
   std::filesystem::path BuildDailyDir(const std::string& date_stamp) const;
 
-  std::string BuildCurrentDateStamp() const;
-
   std::string BuildBaseFileName() const;
 
   std::filesystem::path BuildDailyLogPath(const std::string& date_stamp) const;
@@ -75,8 +72,6 @@ class EffectiveLogFileManager {
 
   std::filesystem::path BuildIndexedDailyLogPath(const std::string& date_stamp,
                                                  int path_index) const;
-
-  std::string ExtractDateStamp(const std::filesystem::path& file_path) const;
 
   void OpenActiveLogStreamLocked(const std::filesystem::path& file_path);
 
@@ -103,7 +98,6 @@ class EffectiveLogFileManager {
   std::filesystem::path root_dir_;
   std::string business_name_;
   std::string receiver_public_key_;
-  int compression_level_;
   megabytes max_single_file_size_;
   megabytes max_total_file_size_;
   std::mutex mutex_;

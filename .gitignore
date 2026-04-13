@@ -3,3 +3,5 @@ build-*/
 *.o
 *.a
 *.so
+effective_sink_demo_logs/
+multi_sink_demo_logs/
